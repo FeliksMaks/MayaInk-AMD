@@ -15,7 +15,6 @@
 - GSQ-RCO: the expert kernels use int8 dots by default (the window's checks use the same sums); plain decode within
   0.6% of 1.4.0, agreement with the llama.cpp reference unchanged within near ties. `IK2_TOK_I8=0` restores 1.4.0's
   float path. The UD file gives the same tokens and speed as 1.4.0.
-- Licence: Apache 2.0 for this repository's code; the upstream engine's code keeps its MIT licence (`LICENSES/`).
 
 ## 1.4.0 - 2026-11-27
 

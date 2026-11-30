@@ -225,8 +225,7 @@ benchmarked and checked against the llama.cpp reference on the two GPUs above be
 
 ## Credits and licences
 
-Code: Apache 2.0 (see [LICENSE](LICENSE) and [NOTICE](NOTICE)); the upstream engine's code stays under its MIT
-license ([LICENSES/project-maya-MIT.txt](LICENSES/project-maya-MIT.txt)). Parts of `src/ik2/ik2_rdna.inc` follow designs from CIRU AI's
+Code: MIT (see [LICENSE](LICENSE)), as the upstream engine. Parts of `src/ik2/ik2_rdna.inc` follow designs from CIRU AI's
 Apache-2.0 project; those kernels are marked in the source. [NOTICE](NOTICE) lists every source with its version and the
 files involved. `third_party/ggml/ggml-common.h` (the i-quant grids) is ggml's, MIT. The model is by Thinking Machines
 Lab (Apache-2.0) and the GGUF files by Unsloth and ISTA-DASLab; none is included.
