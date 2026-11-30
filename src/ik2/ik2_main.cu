@@ -2515,15 +2515,69 @@ static const bool g_kprof = getenv("IK2_KPROF") && atoi(getenv("IK2_KPROF"));
 static double g_kp[12] = {}, g_kp_last = 0;
 static long g_kp_tok = 0;
 static inline double kp_now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+static double g_kpl[64] = {};   // (IK2_KPROF=2: the experts' time of each layer visit)
+static int g_kpl_ty[64][3] = {};
+static int g_kp_vis = -1;
 static inline void KM(int i) {
     if (!g_kprof) return;
     cudaStreamSynchronize(g_s);
     const double t = kp_now();
     if (i >= 0) g_kp[i] += t - g_kp_last; else ++g_kp_tok;
+    if (i == 6 && g_kp_vis >= 0 && g_kp_vis < 64) g_kpl[g_kp_vis] += t - g_kp_last;
     g_kp_last = t;
 }
+// (AMD port) IK2_KPROF=1 with IK2_GRAPH=0: the verify window's groups too (KB), averaged over the windows
+static double g_kb[12] = {}, g_kb_last = 0;
+static long g_kb_win = 0, g_kb_tok = 0;
+// (IK2_KPROF=3: GPU timestamps instead - an event at each mark, read once at the window's end (KB(9)): no syncs
+//  between the stages, the GPU's own time of each)
+static cudaEvent_t g_kb_ev[1024];
+static int g_kb_ev_stage[1024], g_kb_nev = 0;
+static inline void KB(int i, int T = 0) {
+    if (!g_kprof) return;
+    static const bool ev = getenv("IK2_KPROF") && atoi(getenv("IK2_KPROF")) >= 3;
+    if (ev) {
+        if (!g_kb_ev[0])
+            for (auto& e : g_kb_ev) cudaEventCreate(&e);
+        if (i < 0) ++g_kb_win, g_kb_tok += T, g_kb_nev = 0;
+        if (g_kb_nev < 1024) {
+            g_kb_ev_stage[g_kb_nev] = i;
+            cudaEventRecord(g_kb_ev[g_kb_nev++], g_s);
+        }
+        if (i == 9) {   // (the window's end: the stages' GPU times between consecutive marks)
+            cudaEventSynchronize(g_kb_ev[g_kb_nev - 1]);
+            for (int e = 1; e < g_kb_nev; ++e) {
+                float ms = 0.0f;
+                cudaEventElapsedTime(&ms, g_kb_ev[e - 1], g_kb_ev[e]);
+                if (g_kb_ev_stage[e] >= 0) g_kb[g_kb_ev_stage[e]] += ms * 1e-3;
+            }
+        }
+        return;
+    }
+    cudaStreamSynchronize(g_s);
+    const double t = kp_now();
+    if (i >= 0) g_kb[i] += t - g_kb_last; else ++g_kb_win, g_kb_tok += T;
+    g_kb_last = t;
+}
+void kprof_block_report() {
+    if (!g_kprof || !g_kb_win) return;
+    static const char* nm[11] = {"loop msgs", "norms/res", "projections", "attention", "wo+res", "router", "experts",
+                                 "combine", "final res", "head", "(empty)"};
+    double tot = 0;
+    for (int i = 0; i < 10; ++i) tot += g_kb[i];
+    std::fprintf(stderr, "kprof window: %ld windows (%.2f tokens a window), %.3f ms a window:", g_kb_win,
+                 (double) g_kb_tok / g_kb_win, 1e3 * tot / g_kb_win);
+    for (int i = 0; i < 10; ++i) std::fprintf(stderr, " %s %.3f", nm[i], 1e3 * g_kb[i] / g_kb_win);
+    std::fprintf(stderr, "\n");
+}
 void kprof_report() {
+    kprof_block_report();
     if (!g_kprof || !g_kp_tok) return;
+    if (getenv("IK2_KPROF") && atoi(getenv("IK2_KPROF")) >= 2)
+        for (int v = 0; v < 64; ++v)
+            if (g_kpl[v] > 0)
+                std::printf("  experts visit %2d: %.3f ms (types gate %d up %d down %d)\n", v, g_kpl[v] / g_kp_tok * 1e3,
+                            g_kpl_ty[v][0], g_kpl_ty[v][1], g_kpl_ty[v][2]);
     static const char* nm[11] = {"loop msgs", "norms/res", "projections", "attention", "wo+res", "router", "experts",
                                  "combine", "final res", "head", "(empty mark)"};
     const double e = g_kp[10] / g_kp_tok;
@@ -2819,6 +2873,10 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                 k::experts_down(W.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
             }
         }
+        if (g_kprof) {
+            g_kp_vis = vis;
+            for (int q = 0; q < 3; ++q) g_kpl_ty[vis & 63][q] = Ly.ty[q];
+        }
         KM(6);
         for (int dup_i = 0; dup_i < ((g_skip & 64) ? 0 : (g_dup & 64) ? 2 : 1); ++dup_i)
         if (!pipe_combined)
@@ -2991,6 +3049,17 @@ void tile_rows(const Mat& m, int r0, int n, const uint16_t* x16, int T, float* y
     k::q8_tile(m.q8 + (size_t) r0 * m.K, m.q8d + (size_t) r0 * (m.K >> 5), n, m.K, x16, T, y, ldy, g_s);
 }
 
+// (AMD port) IK2_WIN_EXACT=1: the window's dense products on its F32 rows through the token path's planar Q8_0 GEMV
+// (mv_q8p_rows: each row's sum the token's, the weights read once a window); parts not planar Q8_0 go through tile_rows
+static const bool g_win_exact = !(getenv("IK2_WIN_EXACT") && !atoi(getenv("IK2_WIN_EXACT")));   // (default on: exact, a little faster)
+void win_rows(const Mat& m, int r0, int n, const float* x32, int ldx, const uint16_t* x16, int T, float* y, int ldy) {
+    if (g_win_exact && m.q8 && T <= 8 && m.K % 128 == 0) {
+        k::mv_q8p_rows(m.q8 + (size_t) r0 * m.K, m.q8d + (size_t) r0 * (m.K >> 5), n, m.K, x32, ldx, T, y, ldy, g_s);
+        return;
+    }
+    tile_rows(m, r0, n, x16, T, y, ldy);
+}
+
 void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
     const Config& c = M.c;
     const int C = c.C, HD = c.H * c.D, KD = c.KV * c.D, HR = c.H * c.d_rel, S = T * c.K;
@@ -3002,6 +3071,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
     CU(cudaMemcpyAsync(W.pos, g_blk.pos_h, (size_t) T * 4, cudaMemcpyHostToDevice, g_s));
     auto blk = [&](int i) { return W.blocks + (size_t) i * W.blk_ld * C; };
     int nb = 0, nb_pre = 0, n_bank = 0;
+    KB(-1, T);
     for (int vis = 0; vis < c.n_visit; ++vis) {
         const int l = M.V[vis].l;
         Layer& Ly = bind_visit(M, vis);
@@ -3024,6 +3094,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                                        g_blk.lp_msg, g_s);
             }
         }
+        KB(0);
         if (M.V[vis].pass > 0) msg = g_blk.lp_msg + (size_t) (l - c.core0) * 4 * TC;   // [4][T][C]: q, k, v, MoE
         if (g_taps) {
             const int tap = draft_tap(c, l, vis);
@@ -3056,6 +3127,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                 for (int j = 0; j < (sep ? 3 : 1); ++j) k::rms_f16(W.h, nw[j], T, C, c.eps, y16[j], x3[j], g_s);
             }
         }
+        KB(1);
         // the projections (the tensor cores), the k and v short convs (their histories and inputs recorded)
         float *q_p, *r_p, *gate_p;
         int q_ld, r_ld, gate_ld;
@@ -3063,12 +3135,12 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
             const Mat& m = Ly.wqkvrg;   // q | k | v | r | gate
             const int N = m.N;
             if (!sep) {
-                tile_rows(m, 0, N, W.x16, T, W.qkv, N);
+                win_rows(m, 0, N, W.xq, C, W.x16, T, W.qkv, N);
             } else {
-                tile_rows(m, 0, HD, W.x16, T, W.qkv, N);
-                tile_rows(m, HD, KD, W.xk16, T, W.qkv + HD, N);
-                tile_rows(m, HD + KD, KD, W.xv16, T, W.qkv + HD + KD, N);
-                tile_rows(m, HD + 2 * KD, N - HD - 2 * KD, W.x16, T, W.qkv + HD + 2 * KD, N);
+                win_rows(m, 0, HD, W.xq, C, W.x16, T, W.qkv, N);
+                win_rows(m, HD, KD, W.xk, C, W.xk16, T, W.qkv + HD, N);
+                win_rows(m, HD + KD, KD, W.xv, C, W.xv16, T, W.qkv + HD + KD, N);
+                win_rows(m, HD + 2 * KD, N - HD - 2 * KD, W.xq, C, W.x16, T, W.qkv + HD + 2 * KD, N);
             }
             q_p = W.qkv, r_p = W.qkv + HD + 2 * KD, gate_p = r_p + HR;
             q_ld = r_ld = gate_ld = N;
@@ -3079,26 +3151,42 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
         } else {
             const Mat& m = Ly.wqrg;     // q | r | gate
             const int N = m.N;
-            tile_rows(m, 0, N, W.x16, T, W.qkv, N);
+            win_rows(m, 0, N, W.xq, C, W.x16, T, W.qkv, N);
             q_p = W.qkv, r_p = W.qkv + HD, gate_p = r_p + HR;
             q_ld = r_ld = gate_ld = N;
             const int DL = c.KV * 4;
             float *kd = W.dyn, *vd = W.dyn + (size_t) T * DL;
             k::mv_f16_rows(Ly.sc_k_dyn16, DL, C, W.xk, C, T, kd, DL, g_s);
             k::mv_f16_rows(Ly.sc_v_dyn16, DL, C, W.xv, C, T, vd, DL, g_s);
-            tile_rows(Ly.wk, 0, KD, W.xk16, T, W.kk, KD);
-            tile_rows(Ly.wv, 0, KD, W.xv16, T, W.vv, KD);
+            win_rows(Ly.wk, 0, KD, W.xk, C, W.xk16, T, W.kk, KD);
+            win_rows(Ly.wv, 0, KD, W.xv, C, W.xv16, T, W.vv, KD);
             k::conv_block(W.kk, KD, Ly.h_k, Ly.sc_k, kd, DL, c.KV, T, KD, nullptr, 0, W.kconv, KD, Ly.rec_old[0],
                           Ly.rec_x[0], g_s);
             k::conv_block(W.vv, KD, Ly.h_v, Ly.sc_v, vd, DL, c.KV, T, KD, nullptr, 0, W.vconv, KD, Ly.rec_old[1],
                           Ly.rec_x[1], g_s);
         }
+        KB(2);
         // the clips, the window's K and V into the cache at its positions, the attention of its queries
         const int extent = Ly.sliding ? c.extent_swa : c.extent;
         const int window = Ly.sliding ? c.window : (1 << 30);
         const int ring = Ly.sliding ? Ly.kv_cap : 0;
         const int ns = Ly.sliding ? std::min(g_mma_split, std::max(1, (c.window + 63) / 64)) : g_mma_split;
         uint16_t* q16 = W.x16;
+        // (AMD port) IK2_WIN_TOKEN bit 1: the window's attention a row at a time through the token kernels (prep, then
+        // attention, row 0 first): causal as the token path and its arithmetic - each row's output the token's bits
+        static const int win_tok = getenv("IK2_WIN_TOKEN") ? atoi(getenv("IK2_WIN_TOKEN")) : 1;   // (default 1: drafted == plain on GSQ, no slower)
+        if ((win_tok & 1) && !g_kv_fp8) {
+            for (int t = 0; t < T; ++t) {
+                uint16_t* q16t = W.x16 + (size_t) t * HD;
+                k::prep_qkv_r_f16_at(q_p + (size_t) t * q_ld, Ly.q_clip, W.kconv + (size_t) t * KD, Ly.kc,
+                                     W.vconv + (size_t) t * KD, Ly.vc, r_p + (size_t) t * r_ld, Ly.r_clip, c.H, c.KV, c.D,
+                                     c.d_rel, c.qk_clip, c.rel_clip, c.eps, W.pos + t, !Ly.sliding, c.alpha, c.n_floor,
+                                     Ly.kv_cap, q16t, g_s, Ly.sink16, W.xq + (size_t) t * C, C, W.sink + (size_t) t * c.H);
+                k::attn_decode_mma_f16(q16t, r_p + (size_t) t * r_ld, W.sink + (size_t) t * c.H, Ly.kc, Ly.vc, ring, c.H,
+                                       c.KV, W.pos + t, 0, ns, qk_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg,
+                                       W.o + (size_t) t * HD, gate_p + (size_t) t * gate_ld, q16t, g_s, nullptr);
+            }
+        } else
         if (g_kv_fp8) {
             k::prep_qkv_r_fp8_block(q_p, q_ld, Ly.q_clip, W.kconv, Ly.kc8, W.vconv, Ly.vc8, r_p, r_ld, Ly.r_clip, T, c.H,
                                     c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding, c.alpha,
@@ -3113,13 +3201,15 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
             k::attn_block_f16(q16, r_p, r_ld, W.sink, Ly.kc, Ly.vc, ring, c.H, c.KV, W.pos, T, ns, qk_scale,
                               Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, gate_p, gate_ld, W.x16, g_s);
         }
+        KB(3);
         // the output projection and its short conv (the stream added, but where a block starts)
         const bool first = l % c.block == 0;
         if (first) CU(cudaMemcpyAsync(blk(nb), W.h, TCb, cudaMemcpyDeviceToDevice, g_s));
-        tile_rows(Ly.wo, 0, C, W.x16, T, W.tmp, C);
+        win_rows(Ly.wo, 0, C, W.o, HD, W.x16, T, W.tmp, C);
         k::conv_block(W.tmp, C, Ly.h_attn, Ly.sc_attn, nullptr, 0, 0, T, C, first ? nullptr : W.h, C, W.r, C,
                       Ly.rec_old[2], Ly.rec_x[2], g_s);
         if (first) ++nb;
+        KB(4);
         // the MoE: its input, the router, the picks grouped by expert on the device, the experts
         {
             k::ResStates st{};
@@ -3137,12 +3227,14 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                 k::attn_res_rms_f16(st, nb + 1, Ly.ffn_res_score, 1, T, C, 1e-6f, c.eps, outs, g_s);
             }
         }
+        KB(1);
         k::mv_f16_rows(Ly.router16, c.E, C, W.xq, C, T, W.rlog, c.E, g_s);
         int* rtop = W.route_d;
         float* rw = (float*) (W.route_d + S);
         k::route_rows(W.rlog, Ly.probs_b, T, c.E, c.K, c.route_scale, rtop, rw, g_s);
         k::group_route(rtop, rw, S, c.K, Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], g_blk.blob, g_blk.n,
                        g_blk.tok, g_blk.row, g_blk.sg, g_blk.su, g_blk.wt, g_blk.inv, g_s);
+        KB(5);
 #ifdef IK2_HIP   // (AMD: the block kernels are mma - emulated; the scalar grouped ones unless IK2_BLOCK_MMA=1)
         static const bool block_mma = getenv("IK2_BLOCK_MMA") && atoi(getenv("IK2_BLOCK_MMA"));
 #else
@@ -3166,9 +3258,11 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
             k::experts_down_g(g_blk.blob, g_blk.n, g_blk.row, S, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32,
                               g_s);
         }
+        KB(6);
         k::moe_combine_f32(W.y32, g_blk.inv, g_blk.wt, T, c.K, C, W.tmp, false, g_s);
         k::conv_block(W.tmp, C, Ly.h_mlp, Ly.sc_mlp, nullptr, 0, 0, T, C, W.r, C, W.h, C, Ly.rec_old[3], Ly.rec_x[3],
                       g_s);
+        KB(7);
     }
     if (out_mode == OutMode::kNone) return;
     {   // the head: every token's logits
@@ -3180,7 +3274,11 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
         k::attn_res_rms_f16(st, nb + 1, M.out_res_score, 1, T, C, 1e-6f, c.eps, outs, g_s);
         if (g_taps)
             CU(cudaMemcpyAsync(g_taps + (size_t) g_final_tap * g_taps_ld * C, W.xq, TCb, cudaMemcpyDeviceToDevice, g_s));
-        tile_rows(M.out_w, 0, c.n_rows, W.x16, T, W.logits, c.n_rows);
+        static const int win_tok_h = getenv("IK2_WIN_TOKEN") ? atoi(getenv("IK2_WIN_TOKEN")) : 0;
+        if (win_tok_h & 2)   // (IK2_WIN_TOKEN bit 2: the head a row at a time through the token GEMV)
+            for (int t = 0; t < T; ++t) mv1(M.out_w, W.xq + (size_t) t * C, W.logits + (size_t) t * c.n_rows);
+        else
+            tile_rows(M.out_w, 0, c.n_rows, W.x16, T, W.logits, c.n_rows);
         if (out_mode == OutMode::kArgmax) {
             k::argmax_rows(W.logits, c.n_rows, T, c.n_vocab, W.argmax_d, g_s);
             CU(cudaMemcpyAsync(W.argmax_h, W.argmax_d, (size_t) T * 4, cudaMemcpyDeviceToHost, g_s));
@@ -3198,6 +3296,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                                    (size_t) c.n_vocab * 4, cudaMemcpyDeviceToHost, g_s));
         }
     }
+    KB(9);
 }
 
 // The window tok [T] at positions pos0 .. pos0 + T - 1 through the block path: argmax_out [T] (kArgmax) or logits_out
@@ -3347,7 +3446,7 @@ struct SpecCtl {
 // verified as one window.  next: the tokens chosen after the anchor - the accepted drafts and the target's own next
 // token (the last: not run yet, the next step's anchor), cut after a stop token.  The anchor and next but its last
 // are then in the cache, the convs' histories taken back to them and the drafter's context written for them.
-void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B, const SampleCfg& sc,
+void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int& B, const SampleCfg& sc,
                const std::vector<int>& stops, std::vector<int>& next) {
     const Config& c = M.c;
     static float *raw = nullptr, *anchor_h = nullptr;
@@ -3363,6 +3462,15 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
         sp0 = now();
     }
     ik2::draft::propose(drafter, anchor, anchor_h, P, nullptr, c.n_rows, c.n_vocab, dr, B - 1);
+    // (AMD port) IK2_DRAFT_CONF=p: the window cut at the first draft the drafter is less than p sure of (DFlash2's
+    // selector confidence; at least one draft kept) - the drafts likely rejected are not verified
+    static const float conf_min = getenv("IK2_DRAFT_CONF") ? (float) atof(getenv("IK2_DRAFT_CONF")) : 0.8f;   // (0: off)
+    if (conf_min > 0.0f)
+        if (const float* cf = ik2::draft::last_conf(drafter)) {
+            int keep = 1;
+            while (keep < B - 1 && cf[keep] >= conf_min) ++keep;
+            B = keep + 1;
+        }
     if (sp_prof) {
         CU(cudaStreamSynchronize(g_s));
         const double t = now();
@@ -4962,6 +5070,12 @@ int main(int argc, char** argv) {
             for (int i = 0; i < nr; ++i) {
                 const int r = pr.second[i];
                 Ly.ty[r] = (int) ti->type;
+                {   // (the token kernels' int8 dots by default for a file with GSQ grid-type experts: GSQ-RCO)
+                    const int t = Ly.ty[r];
+                    if (t == k::kIQ2_XXS || t == k::kIQ2_XS || t == k::kIQ2_S || t == k::kIQ3_S || t == k::kIQ1_S ||
+                        t == k::kQ2_0)
+                        k::set_tok_i8_auto(true);
+                }
                 Ly.eb[r] = per / nr;
                 Ly.stride[r] = per;
                 Ly.scale[r] = sc;
@@ -5269,6 +5383,22 @@ int main(int argc, char** argv) {
             CU(cudaStreamSynchronize(g_s));
             CU(cudaFree(draft_head));
             draft_head = nullptr;
+        }
+        if (const int mt = ik2::draft::mask_token(drafter); mt >= 0) {   // (DFlash2: its mask rows, embedded as the anchor)
+            if (c.n_pass == 1) die("--draft: a DFlash2 drafter reads a looped model's taps (Inkling 2 Mini)");
+            if (mt >= c.n_vocab) die("--draft: the DFlash2 drafter's mask token is outside the vocabulary");
+            float *raw = dalloc<float>(c.C), *mask_h = dalloc<float>(c.C);
+            {   // (embed_row's pinned row is not there yet at this point of the start: the row decoded here)
+                std::vector<float> e((size_t) c.C);
+                const size_t rb = (size_t) c.C / k::block_values(M.embd_type) * k::block_bytes(M.embd_type);
+                k::decode_host(M.embd_type, M.embd + (size_t) mt * rb, c.C, e.data());
+                CU(cudaMemcpy(raw, e.data(), (size_t) c.C * 4, cudaMemcpyHostToDevice));
+                k::rms(raw, M.embd_norm, 1, c.C, c.eps, mask_h, g_s);
+            }
+            CU(cudaStreamSynchronize(g_s));
+            ik2::draft::set_mask_row(drafter, mask_h);
+            CU(cudaFree(raw));
+            CU(cudaFree(mask_h));
         }
         g_taps_ld = std::max(chunk, ik2::draft::kBlock);
         g_taps = dalloc<float>((size_t) (g_final_tap + 1) * g_taps_ld * c.C);
@@ -6021,7 +6151,7 @@ int main(int argc, char** argv) {
                         continue;
                     }
                 }
-                const int B = spec_on ? sctl.choose(std::min(max_new - i - 1, ctx - (int) hist.size())) : 1;
+                int B = spec_on ? sctl.choose(std::min(max_new - i - 1, ctx - (int) hist.size())) : 1;
                 if (B >= 2) {
                     SampleCfg sc;
                     sc.temp = temp, sc.top_p = top_p, sc.top_k = top_k, sc.rng = &rng;
@@ -6250,7 +6380,7 @@ int main(int argc, char** argv) {
         std::vector<int> next;
         while ((int) out.size() < gen && P < ctx) {
             const int room = std::min(gen - (int) out.size(), ctx - P);
-            const int B = ctl.choose(room);
+            int B = ctl.choose(room);
             const double ts = now();
             if (B < 2) {
                 std::vector<float> lo;

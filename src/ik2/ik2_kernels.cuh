@@ -57,6 +57,8 @@ bool dense_q8p_rdna(const int8_t* q, const uint16_t* qd, int N, int K, const uin
 bool dense_f16_rdna(const uint16_t* W, int N, int K, const uint16_t* x16, int T, float* y, int ldy, cudaStream_t s);
 #endif
 /// (AMD port) y [T][ldy] = x16 [T][K] . W^T over a matrix as its GGUF blocks, T <= 8, the weights read once
+/// (AMD port) the token kernels' int8 dots by default (unset IK2_TOK_I8): on for a model with GSQ grid-type experts
+void set_tok_i8_auto(bool on);
 void mv_blocks_multi(int type, const uint8_t* W, int N, int K, const uint16_t* x16, int T, float* y, int ldy,
                      cudaStream_t s);
 /// (AMD port) dst[0 .. n) = src[0 .. n), 4-byte words, on the device (either side may be pinned host memory)
@@ -330,6 +332,9 @@ void unpack_kv_fp8_to_f16(const uint8_t* kc, const uint8_t* vc, int kv_cap, int 
 /// scales (the GGUF's blocks taken apart, the values unchanged) - a warp reads 128 values an instruction.  K a
 /// multiple of 128; q aligned to 4 bytes, x to 16.  decode_q8p_f16: the same matrix as FP16 (n values).
 void mv_q8p(const int8_t* q, const uint16_t* d, int N, int K, const float* x, float* y, cudaStream_t s);
+/// (AMD port) T <= 8 rows x (ldx apart) through planar Q8_0, each row's sum mv_q8p's bit for bit: y [T] rows ldy apart
+void mv_q8p_rows(const int8_t* q, const uint16_t* d, int N, int K, const float* x, int ldx, int T, float* y, int ldy,
+                 cudaStream_t s);
 /// ... with a short conv (conv4's, one token) as the product's epilogue: the rows [r0, r0 + n) go through it - hist
 /// [3][n], w [n][4], dyn [heads * 4] or null, res [n] added or null - to y [n] instead of to the product's y, and
 /// hist takes the row.  A launch less a conv: every launch of a token costs 2 us and more, whatever it does.

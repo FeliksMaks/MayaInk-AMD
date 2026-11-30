@@ -2391,7 +2391,8 @@ __device__ __forceinline__ float sdot4_u8(uint32_t g, uint32_t s, float4 x) {   
            __int_as_float(__float_as_int((float) (g >> 24) * x.w) ^ (((s >> 3) & 1u) << 31));
 }
 // block b (98 bytes, 2-aligned), sub-block ib32
-__device__ __forceinline__ float iq3xxs_sub_dot(const uint8_t* b, int ib32, const float4 (&xv)[8]) {
+__device__ __forceinline__ float iq3xxs_sub_dot(const uint8_t* b, int ib32, const float4 (&xv)[8],
+                                                const uint32_t* lg = nullptr) {
     const float d = half_bits_to_float(__ldg((const uint16_t*) b));
     const uint16_t* qs = (const uint16_t*) (b + 2 + 8 * ib32);
     const uint16_t* sp = (const uint16_t*) (b + 66 + 4 * ib32);
@@ -2400,7 +2401,8 @@ __device__ __forceinline__ float iq3xxs_sub_dot(const uint8_t* b, int ib32, cons
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
         const uint32_t qq = __ldg(qs + l);
-        const uint32_t g1 = __ldg(d_iq3xxs_grid + (qq & 0xFFu)), g2 = __ldg(d_iq3xxs_grid + (qq >> 8));
+        const uint32_t g1 = lg ? lg[qq & 0xFFu] : __ldg(d_iq3xxs_grid + (qq & 0xFFu));
+        const uint32_t g2 = lg ? lg[qq >> 8] : __ldg(d_iq3xxs_grid + (qq >> 8));
         const uint32_t sg = iq_signs8((aux >> (7 * l)) & 127u);
         a += sdot4_u8(g1, sg, xv[2 * l]) + sdot4_u8(g2, sg >> 4, xv[2 * l + 1]);
     }
@@ -2665,7 +2667,7 @@ __host__ __device__ constexpr bool gsq_type(int t) {
 }
 // (AMD port) the token kernels' compile-time types: the GSQ types and GSQ-RCO's main expert types IQ3_XXS / IQ4_NL
 // (IK2_TOKTY=0: IQ3_XXS / IQ4_NL back on the run-time type path)
-__host__ __device__ constexpr bool tok_fast_type(int t) { return gsq_type(t) || t == kIQ3_XXS || t == kIQ4_NL; }
+__host__ __device__ constexpr bool tok_fast_type(int t) { return gsq_type(t) || t == kIQ3_XXS || t == kIQ4_NL || t == kIQ4_XS; }
 // four / two bytes as a uint32 from any address (the block sizes 18 / 50 / 66 / 74 / 82 / 110 put rows anywhere)
 __device__ __forceinline__ uint32_t gsq_ld4u(const uint8_t* p) {
     uint32_t v;
@@ -2683,9 +2685,12 @@ __device__ __forceinline__ float gsq_iq1_dot4(uint32_t n, float d8, float4 x) {
            ((float) ((int) ((n >> 16) & 15u) - 1) + d8) * x.z + ((float) ((int) ((n >> 24) & 15u) - 1) + d8) * x.w;
 }
 template <int TY>
-__device__ __forceinline__ float gsq_sub32_dot(const uint8_t* w, int sb, const float4 (&xv)[8]) {
+__device__ __forceinline__ float gsq_sub32_dot(const uint8_t* w, int sb, const float4 (&xv)[8],
+                                               const void* lg = nullptr) {
     if constexpr (TY == kIQ3_XXS) {
-        return iq3xxs_sub_dot(w + (size_t) (sb >> 3) * 98, sb & 7, xv);
+        return iq3xxs_sub_dot(w + (size_t) (sb >> 3) * 98, sb & 7, xv, (const uint32_t*) lg);
+    } else if constexpr (TY == kIQ4_XS) {   // (AMD port: IQ4_XS experts, e.g. bartowski's) 256-blocks of 136 bytes
+        return iq4xs_sub_dot(w + (size_t) (sb >> 3) * 136, sb & 7, xv);
     } else if constexpr (TY == kIQ4_NL) {   // d, qs [16]: byte j's low nibble value j, its high nibble j + 16
         const uint8_t* b = w + (size_t) sb * 18;
         const float d = half_bits_to_float((uint16_t) gsq_ld2u(b));
@@ -2705,7 +2710,8 @@ __device__ __forceinline__ float gsq_sub32_dot(const uint8_t* w, int sb, const f
         float a = 0.0f;
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
-            const uint32_t n = __ldg(ik2_grid::dev::iq1s_grid_gpu + (((q >> (8 * l)) & 0xFFu) | (((h >> (3 * l)) & 7u) << 8)));
+            const int gi = (int) (((q >> (8 * l)) & 0xFFu) | (((h >> (3 * l)) & 7u) << 8));
+            const uint32_t n = lg ? ((const uint32_t*) lg)[gi] : __ldg(ik2_grid::dev::iq1s_grid_gpu + gi);
             a += gsq_iq1_dot4(n, d8, xv[2 * l]) + gsq_iq1_dot4(n >> 4, d8, xv[2 * l + 1]);
         }
         return dl * a;
@@ -2717,7 +2723,8 @@ __device__ __forceinline__ float gsq_sub32_dot(const uint8_t* w, int sb, const f
         float a = 0.0f;
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
-            const uint64_t g = iq2xxs_grid_at((int) ((qw >> (8 * l)) & 0xFFu));
+            const int gi = (int) ((qw >> (8 * l)) & 0xFFu);
+            const uint64_t g = lg ? ((const uint64_t*) lg)[gi] : iq2xxs_grid_at(gi);
             const uint32_t sg = iq_signs8((aux >> (7 * l)) & 127u);
             a += sdot4_u8((uint32_t) g, sg, xv[2 * l]) + sdot4_u8((uint32_t) (g >> 32), sg >> 4, xv[2 * l + 1]);
         }
@@ -2736,10 +2743,11 @@ __device__ __forceinline__ float gsq_sub32_dot(const uint8_t* w, int sb, const f
             uint32_t sg;
             if constexpr (xs) {   // a 16-bit entry: a 9-bit grid index and 7 sign bits
                 const uint32_t q16 = (uint32_t) q[2 * l] | ((uint32_t) q[2 * l + 1] << 8);
-                g = iq2xs_grid_at((int) (q16 & 511u));
+                g = lg ? ((const uint64_t*) lg)[q16 & 511u] : iq2xs_grid_at((int) (q16 & 511u));
                 sg = iq_signs8(q16 >> 9);
             } else {   // a grid byte and its 2 top bits in qh, the signs a byte
-                g = iq2s_grid_at((int) q[l] | (int) (((uint32_t) b[66 + ib] << (8 - 2 * l)) & 0x300u));
+                const int gi = (int) q[l] | (int) (((uint32_t) b[66 + ib] << (8 - 2 * l)) & 0x300u);
+                g = lg ? ((const uint64_t*) lg)[gi] : iq2s_grid_at(gi);
                 sg = b[34 + 4 * ib + l];
             }
             const float v = sdot4_u8((uint32_t) g, sg, xv[2 * l]) + sdot4_u8((uint32_t) (g >> 32), sg >> 4, xv[2 * l + 1]);
@@ -2756,8 +2764,10 @@ __device__ __forceinline__ float gsq_sub32_dot(const uint8_t* w, int sb, const f
         float a = 0.0f;
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
-            const uint32_t g1 = iq3s_grid_at((int) q[2 * l] | (int) ((h << (8 - 2 * l)) & 256u));
-            const uint32_t g2 = iq3s_grid_at((int) q[2 * l + 1] | (int) ((h << (7 - 2 * l)) & 256u));
+            const int i1 = (int) q[2 * l] | (int) ((h << (8 - 2 * l)) & 256u);
+            const int i2 = (int) q[2 * l + 1] | (int) ((h << (7 - 2 * l)) & 256u);
+            const uint32_t g1 = lg ? ((const uint32_t*) lg)[i1] : iq3s_grid_at(i1);
+            const uint32_t g2 = lg ? ((const uint32_t*) lg)[i2] : iq3s_grid_at(i2);
             const uint32_t sg = b[74 + 4 * ib + l];
             a += sdot4_u8(g1, sg, xv[2 * l]) + sdot4_u8(g2, sg >> 4, xv[2 * l + 1]);
         }
@@ -2786,6 +2796,15 @@ __device__ __forceinline__ void gsq_vals32(const uint8_t* row, int b32, float (&
         const uint8_t* q = b + 2 + 8 * (b32 & 1);
 #pragma unroll
         for (int j = 0; j < 32; ++j) y[j] = (float) ((int) ((q[j >> 2] >> (2 * (j & 3))) & 3u) - 1) * d;
+    } else if constexpr (TY == kIQ4_XS) {
+        const uint8_t* b = row + (size_t) (b32 >> 3) * 136;
+        const int ib = b32 & 7;
+        const uint32_t h = gsq_ld4u(b), sl = gsq_ld4u(b + 4);
+        const int ls = (int) ((sl >> (4 * ib)) & 0xFu) | (int) (((h >> (16 + 2 * ib)) & 3u) << 4);
+        const float dl = half_bits_to_float((uint16_t) (h & 0xFFFFu)) * (float) (ls - 32);
+        const uint8_t* q = b + 8 + 16 * ib;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) y[j] = dl * (float) iq4nl_at(q[j] & 0xF), y[16 + j] = dl * (float) iq4nl_at(q[j] >> 4);
     } else if constexpr (TY == kIQ3_XXS) {   // d, qs [64] grid indices, [8] u32: a 4-bit scale + 4 x 7 sign bits
         const uint8_t* b = row + (size_t) (b32 >> 3) * 98;
         const int ib = b32 & 7;
@@ -2874,14 +2893,506 @@ __device__ __forceinline__ void gsq_vals32(const uint8_t* row, int b32, float (&
 __host__ __device__ constexpr bool gsq_tile_type(int t) { return gsq_type(t) || t == kIQ3_XXS; }
 
 // a warp's dot of one row of K values of type TY (a gsq_type) with xs (shared, padded: xp); every lane gets it
+// (AMD port) IK2_TOK_I8=1: the token kernels' compile-time types on int8 dots (llama.cpp's vec_dot_*_q8_1 way): the
+// token's input quantized once a block to int8 a 32-value sub-block (scale amax / 127), each weight sub-block's int8
+// values against it with v_dot4 (dp4a), F32 only for the scales.  The grid types' signs split the input's bytes: the
+// dot of the magnitudes with the positive-sign bytes, less the one with the others.
+__device__ __forceinline__ uint32_t i8_sign_mask4(uint32_t s) {   // bits 0..3 of s -> bytes 0xFF
+    return ((s & 1u) | ((s & 2u) << 7) | ((s & 4u) << 14) | ((s & 8u) << 21)) * 0xFFu;
+}
+__device__ __forceinline__ int i8_sdot(uint32_t g, uint32_t s4, int x) {   // sum (+-g_j) x_j, sign bit j of s4
+    const uint32_t m = i8_sign_mask4(s4);
+    return __dp4a((int) g, x & (int) ~m, 0) - __dp4a((int) g, x & (int) m, 0);
+}
 template <int TY>
-__device__ float row_dot_gsq(const uint8_t* w, const float* xs, int K) {
+__device__ __forceinline__ float gsq_sub32_i8(const uint8_t* w, int sb, const int (&xq)[8]) {
+    if constexpr (TY == kIQ4_NL || TY == kIQ4_XS) {
+        const uint8_t* b;
+        const uint8_t* qs;
+        float d;
+        if constexpr (TY == kIQ4_NL) {
+            b = w + (size_t) sb * 18;
+            qs = b + 2;
+            d = half_bits_to_float((uint16_t) gsq_ld2u(b));
+        } else {
+            b = w + (size_t) (sb >> 3) * 136;
+            const int ib = sb & 7;
+            const uint32_t h = gsq_ld4u(b), sl = gsq_ld4u(b + 4);
+            const int ls = (int) ((sl >> (4 * ib)) & 0xFu) | (int) (((h >> (16 + 2 * ib)) & 3u) << 4);
+            d = half_bits_to_float((uint16_t) (h & 0xFFFFu)) * (float) (ls - 32);
+            qs = b + 8 + 16 * ib;
+        }
+        int a = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t q = gsq_ld4u(qs + 4 * k);
+            a = __dp4a((int) iq4nl_lut4(q, false), xq[k], a);
+            a = __dp4a((int) iq4nl_lut4(q, true), xq[4 + k], a);
+        }
+        return d * (float) a;
+    } else if constexpr (TY == kIQ3_XXS) {
+        const uint8_t* b = w + (size_t) (sb >> 3) * 98;
+        const int ib = sb & 7;
+        const float d = half_bits_to_float((uint16_t) gsq_ld2u(b));
+        const uint8_t* qs = b + 2 + 8 * ib;
+        const uint32_t aux = gsq_ld4u(b + 66 + 4 * ib);
+        int a = 0;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t qq = gsq_ld2u(qs + 2 * l);
+            const uint32_t sg = iq_signs8((aux >> (7 * l)) & 127u);
+            a += i8_sdot(iq3xxs_grid_at((int) (qq & 0xFFu)), sg, xq[2 * l]) +
+                 i8_sdot(iq3xxs_grid_at((int) (qq >> 8)), sg >> 4, xq[2 * l + 1]);
+        }
+        return d * (0.5f + (float) (aux >> 28)) * 0.5f * (float) a;
+    } else if constexpr (TY == kIQ2_XXS) {
+        const uint8_t* b = w + (size_t) (sb >> 3) * 66;
+        const uint8_t* q = b + 2 + 8 * (sb & 7);
+        const uint32_t qw = gsq_ld4u(q), aux = gsq_ld4u(q + 4);
+        const float d = half_bits_to_float((uint16_t) gsq_ld2u(b));
+        int a = 0;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint64_t g = iq2xxs_grid_at((int) ((qw >> (8 * l)) & 0xFFu));
+            const uint32_t sg = iq_signs8((aux >> (7 * l)) & 127u);
+            a += i8_sdot((uint32_t) g, sg, xq[2 * l]) + i8_sdot((uint32_t) (g >> 32), sg >> 4, xq[2 * l + 1]);
+        }
+        return d * (0.5f + (float) (aux >> 28)) * 0.25f * (float) a;
+    } else if constexpr (TY == kIQ2_XS || TY == kIQ2_S) {
+        constexpr bool xs = TY == kIQ2_XS;
+        const uint8_t* b = w + (size_t) (sb >> 3) * (xs ? 74 : 82);
+        const int ib = sb & 7;
+        const uint8_t* q = b + 2 + (xs ? 8 * ib : 4 * ib);
+        const uint32_t sc = b[xs ? 66 + ib : 74 + ib];
+        const float d = half_bits_to_float((uint16_t) gsq_ld2u(b));
+        int a0 = 0, a1 = 0;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            uint64_t g;
+            uint32_t sg;
+            if constexpr (xs) {
+                const uint32_t q16 = (uint32_t) q[2 * l] | ((uint32_t) q[2 * l + 1] << 8);
+                g = iq2xs_grid_at((int) (q16 & 511u));
+                sg = iq_signs8(q16 >> 9);
+            } else {
+                g = iq2s_grid_at((int) q[l] | (int) (((uint32_t) b[66 + ib] << (8 - 2 * l)) & 0x300u));
+                sg = b[34 + 4 * ib + l];
+            }
+            const int v = i8_sdot((uint32_t) g, sg, xq[2 * l]) + i8_sdot((uint32_t) (g >> 32), sg >> 4, xq[2 * l + 1]);
+            (l < 2 ? a0 : a1) += v;
+        }
+        return d * 0.25f * ((0.5f + (float) (sc & 15)) * (float) a0 + (0.5f + (float) (sc >> 4)) * (float) a1);
+    } else if constexpr (TY == kIQ3_S) {
+        const uint8_t* b = w + (size_t) (sb >> 3) * 110;
+        const int ib = sb & 7;
+        const uint8_t* q = b + 2 + 8 * ib;
+        const uint32_t h = b[66 + ib];
+        const float dl = half_bits_to_float((uint16_t) gsq_ld2u(b)) *
+                         (float) (1 + 2 * ((b[106 + (ib >> 1)] >> (4 * (ib & 1))) & 0xF));
+        int a = 0;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t g1 = iq3s_grid_at((int) q[2 * l] | (int) ((h << (8 - 2 * l)) & 256u));
+            const uint32_t g2 = iq3s_grid_at((int) q[2 * l + 1] | (int) ((h << (7 - 2 * l)) & 256u));
+            const uint32_t sg = b[74 + 4 * ib + l];
+            a += i8_sdot(g1, sg, xq[2 * l]) + i8_sdot(g2, sg >> 4, xq[2 * l + 1]);
+        }
+        return dl * (float) a;
+    } else if constexpr (TY == kIQ1_S) {   // (g + 1 nibbles; value g + d8: dot(g+1) - sum(x) + d8 sum(x))
+        const uint8_t* b = w + (size_t) (sb >> 3) * 50;
+        const int ib = sb & 7;
+        const uint32_t q = gsq_ld4u(b + 2 + 4 * ib), h = gsq_ld2u(b + 34 + 2 * ib);
+        const float dl = half_bits_to_float((uint16_t) gsq_ld2u(b)) * (float) (2 * (int) ((h >> 12) & 7u) + 1);
+        const float d8 = (h & 0x8000u) ? -0.125f : 0.125f;
+        int av = 0, ax = 0;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t n = __ldg(ik2_grid::dev::iq1s_grid_gpu + (((q >> (8 * l)) & 0xFFu) | (((h >> (3 * l)) & 7u) << 8)));
+            av = __dp4a((int) (n & 0x0F0F0F0Fu), xq[2 * l], av);
+            av = __dp4a((int) ((n >> 4) & 0x0F0F0F0Fu), xq[2 * l + 1], av);
+            ax = __dp4a(0x01010101, xq[2 * l], ax);
+            ax = __dp4a(0x01010101, xq[2 * l + 1], ax);
+        }
+        return dl * ((float) (av - ax) + d8 * (float) ax);
+    } else {   // Q2_0: (q - 1) d, 2-bit codes; sub-block sb: half (sb & 1) of block sb >> 1
+        const uint8_t* b = w + (size_t) (sb >> 1) * 18;
+        const uint8_t* q = b + 2 + 8 * (sb & 1);
+        const uint32_t q0 = gsq_ld4u(q), q1 = gsq_ld4u(q + 4);
+        int av = 0, ax = 0;
+#pragma unroll
+        for (int k4 = 0; k4 < 8; ++k4) {
+            const uint32_t by = ((k4 < 4 ? q0 : q1) >> (8 * (k4 & 3))) & 0xFFu;
+            const uint32_t v = (by & 3u) | (((by >> 2) & 3u) << 8) | (((by >> 4) & 3u) << 16) | ((by >> 6) << 24);
+            av = __dp4a((int) v, xq[k4], av);
+            ax = __dp4a(0x01010101, xq[k4], ax);
+        }
+        return half_bits_to_float((uint16_t) gsq_ld2u(b)) * (float) (av - ax);
+    }
+}
+
+// (AMD port) a 32-value sub-block decoded ONCE to signed int8 words (q[k]: values 4k .. 4k + 3) and its scales, for
+// several tokens' int8 dots (the verify window's grouped experts): gsq_w8_dot gives each token exactly
+// gsq_sub32_i8's result - the same integer sums (the grid signs applied to the weights instead of the inputs: the grid
+// values are never 0, so a byte's negation never carries), the same float expression.
+struct GsqW8 {
+    int q[8];
+    float s0, s1, s2;
+};
+__device__ __forceinline__ uint32_t i8_neg_bytes(uint32_t g, uint32_t s4) {   // bytes of g negated where bit j of s4
+    const uint32_t m = i8_sign_mask4(s4);
+    return (g ^ m) + (m & 0x01010101u);
+}
+template <int TY>
+__device__ __forceinline__ void gsq_w8(const uint8_t* w, int sb, GsqW8& o) {
+    if constexpr (TY == kIQ4_NL || TY == kIQ4_XS) {
+        const uint8_t* qs;
+        if constexpr (TY == kIQ4_NL) {
+            const uint8_t* b = w + (size_t) sb * 18;
+            qs = b + 2;
+            o.s0 = half_bits_to_float((uint16_t) gsq_ld2u(b));
+        } else {
+            const uint8_t* b = w + (size_t) (sb >> 3) * 136;
+            const int ib = sb & 7;
+            const uint32_t h = gsq_ld4u(b), sl = gsq_ld4u(b + 4);
+            const int ls = (int) ((sl >> (4 * ib)) & 0xFu) | (int) (((h >> (16 + 2 * ib)) & 3u) << 4);
+            o.s0 = half_bits_to_float((uint16_t) (h & 0xFFFFu)) * (float) (ls - 32);
+            qs = b + 8 + 16 * ib;
+        }
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t q = gsq_ld4u(qs + 4 * k);
+            o.q[k] = (int) iq4nl_lut4(q, false);
+            o.q[4 + k] = (int) iq4nl_lut4(q, true);
+        }
+    } else if constexpr (TY == kIQ3_XXS) {
+        const uint8_t* b = w + (size_t) (sb >> 3) * 98;
+        const int ib = sb & 7;
+        const float d = half_bits_to_float((uint16_t) gsq_ld2u(b));
+        const uint8_t* qs = b + 2 + 8 * ib;
+        const uint32_t aux = gsq_ld4u(b + 66 + 4 * ib);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t qq = gsq_ld2u(qs + 2 * l);
+            const uint32_t sg = iq_signs8((aux >> (7 * l)) & 127u);
+            o.q[2 * l] = (int) i8_neg_bytes(iq3xxs_grid_at((int) (qq & 0xFFu)), sg);
+            o.q[2 * l + 1] = (int) i8_neg_bytes(iq3xxs_grid_at((int) (qq >> 8)), sg >> 4);
+        }
+        o.s0 = d * (0.5f + (float) (aux >> 28)) * 0.5f;
+    } else if constexpr (TY == kIQ2_XXS) {
+        const uint8_t* b = w + (size_t) (sb >> 3) * 66;
+        const uint8_t* q = b + 2 + 8 * (sb & 7);
+        const uint32_t qw = gsq_ld4u(q), aux = gsq_ld4u(q + 4);
+        const float d = half_bits_to_float((uint16_t) gsq_ld2u(b));
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint64_t g = iq2xxs_grid_at((int) ((qw >> (8 * l)) & 0xFFu));
+            const uint32_t sg = iq_signs8((aux >> (7 * l)) & 127u);
+            o.q[2 * l] = (int) i8_neg_bytes((uint32_t) g, sg);
+            o.q[2 * l + 1] = (int) i8_neg_bytes((uint32_t) (g >> 32), sg >> 4);
+        }
+        o.s0 = d * (0.5f + (float) (aux >> 28)) * 0.25f;
+    } else if constexpr (TY == kIQ2_XS || TY == kIQ2_S) {
+        constexpr bool xs = TY == kIQ2_XS;
+        const uint8_t* b = w + (size_t) (sb >> 3) * (xs ? 74 : 82);
+        const int ib = sb & 7;
+        const uint8_t* q = b + 2 + (xs ? 8 * ib : 4 * ib);
+        const uint32_t sc = b[xs ? 66 + ib : 74 + ib];
+        const float d = half_bits_to_float((uint16_t) gsq_ld2u(b));
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            uint64_t g;
+            uint32_t sg;
+            if constexpr (xs) {
+                const uint32_t q16 = (uint32_t) q[2 * l] | ((uint32_t) q[2 * l + 1] << 8);
+                g = iq2xs_grid_at((int) (q16 & 511u));
+                sg = iq_signs8(q16 >> 9);
+            } else {
+                g = iq2s_grid_at((int) q[l] | (int) (((uint32_t) b[66 + ib] << (8 - 2 * l)) & 0x300u));
+                sg = b[34 + 4 * ib + l];
+            }
+            o.q[2 * l] = (int) i8_neg_bytes((uint32_t) g, sg);
+            o.q[2 * l + 1] = (int) i8_neg_bytes((uint32_t) (g >> 32), sg >> 4);
+        }
+        o.s0 = 0.5f + (float) (sc & 15), o.s1 = 0.5f + (float) (sc >> 4), o.s2 = d * 0.25f;
+    } else if constexpr (TY == kIQ3_S) {
+        const uint8_t* b = w + (size_t) (sb >> 3) * 110;
+        const int ib = sb & 7;
+        const uint8_t* q = b + 2 + 8 * ib;
+        const uint32_t h = b[66 + ib];
+        o.s0 = half_bits_to_float((uint16_t) gsq_ld2u(b)) * (float) (1 + 2 * ((b[106 + (ib >> 1)] >> (4 * (ib & 1))) & 0xF));
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t g1 = iq3s_grid_at((int) q[2 * l] | (int) ((h << (8 - 2 * l)) & 256u));
+            const uint32_t g2 = iq3s_grid_at((int) q[2 * l + 1] | (int) ((h << (7 - 2 * l)) & 256u));
+            const uint32_t sg = b[74 + 4 * ib + l];
+            o.q[2 * l] = (int) i8_neg_bytes(g1, sg);
+            o.q[2 * l + 1] = (int) i8_neg_bytes(g2, sg >> 4);
+        }
+    } else if constexpr (TY == kIQ1_S) {   // q: the g + 1 nibbles (0..2); value g + d8
+        const uint8_t* b = w + (size_t) (sb >> 3) * 50;
+        const int ib = sb & 7;
+        const uint32_t q = gsq_ld4u(b + 2 + 4 * ib), h = gsq_ld2u(b + 34 + 2 * ib);
+        o.s0 = half_bits_to_float((uint16_t) gsq_ld2u(b)) * (float) (2 * (int) ((h >> 12) & 7u) + 1);
+        o.s1 = (h & 0x8000u) ? -0.125f : 0.125f;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t nn = __ldg(ik2_grid::dev::iq1s_grid_gpu + (((q >> (8 * l)) & 0xFFu) | (((h >> (3 * l)) & 7u) << 8)));
+            o.q[2 * l] = (int) (nn & 0x0F0F0F0Fu);
+            o.q[2 * l + 1] = (int) ((nn >> 4) & 0x0F0F0F0Fu);
+        }
+    } else {   // Q2_0: q the 2-bit codes (0..3); value (q - 1) d
+        const uint8_t* b = w + (size_t) (sb >> 1) * 18;
+        const uint8_t* q = b + 2 + 8 * (sb & 1);
+        const uint32_t q0 = gsq_ld4u(q), q1 = gsq_ld4u(q + 4);
+        o.s0 = half_bits_to_float((uint16_t) gsq_ld2u(b));
+#pragma unroll
+        for (int k4 = 0; k4 < 8; ++k4) {
+            const uint32_t by = ((k4 < 4 ? q0 : q1) >> (8 * (k4 & 3))) & 0xFFu;
+            o.q[k4] = (int) ((by & 3u) | (((by >> 2) & 3u) << 8) | (((by >> 4) & 3u) << 16) | ((by >> 6) << 24));
+        }
+    }
+}
+template <int TY>
+__device__ __forceinline__ float gsq_w8_dot(const GsqW8& o, const int (&xq)[8]) {
+    if constexpr (TY == kIQ1_S || TY == kQ2_0) {
+        int av = 0, ax = 0;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) av = __dp4a(o.q[k], xq[k], av), ax = __dp4a(0x01010101, xq[k], ax);
+        if constexpr (TY == kIQ1_S) return o.s0 * ((float) (av - ax) + o.s1 * (float) ax);
+        else return o.s0 * (float) (av - ax);
+    } else if constexpr (TY == kIQ2_XS || TY == kIQ2_S) {
+        int a0 = 0, a1 = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) a0 = __dp4a(o.q[k], xq[k], a0), a1 = __dp4a(o.q[4 + k], xq[4 + k], a1);
+        return o.s2 * (o.s0 * (float) a0 + o.s1 * (float) a1);
+    } else if constexpr (TY == kIQ4_NL || TY == kIQ4_XS) {
+        int a = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) a = __dp4a(o.q[k], xq[k], a), a = __dp4a(o.q[4 + k], xq[4 + k], a);
+        return o.s0 * (float) a;
+    } else {
+        int a = 0;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) a = __dp4a(o.q[k], xq[k], a);
+        return o.s0 * (float) a;
+    }
+}
+// the int8 copy of a padded F32 row xs (K values): qx [K] int8, dx [K / 32] scales (the block's threads; no barrier)
+__device__ __forceinline__ void i8_quant_xs(const float* xs, int K, int8_t* qx, float* dx) {
+    for (int sb = threadIdx.x; sb < K / 32; sb += blockDim.x) {
+        const float* x = xs + sb * 36;
+        float amax = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) amax = fmaxf(amax, fabsf(x[j]));
+        const float d = amax / 127.0f, id = d > 0.0f ? 1.0f / d : 0.0f;
+        dx[sb] = d;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) qx[sb * 32 + j] = (int8_t) __float2int_rn(x[j] * id);
+    }
+}
+template <int TY>
+__device__ float row_dot_i8(const uint8_t* w, const int8_t* qx, const float* dx, int K) {
+    const int lane = threadIdx.x & 31;
+    float acc = 0.0f;
+    for (int sb = lane; sb < K / 32; sb += 32) {
+        const int4 a = *(const int4*) (qx + sb * 32), c = *(const int4*) (qx + sb * 32 + 16);
+        const int xq[8] = {a.x, a.y, a.z, a.w, c.x, c.y, c.z, c.w};
+        acc += gsq_sub32_i8<TY>(w, sb, xq) * dx[sb];
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    return acc;
+}
+// the token kernels' shared memory past x (floats): the int8 copy and its scales (16-aligned)
+__host__ __device__ constexpr size_t i8_off_floats(int K) { return (xp_floats(K) + 3) & ~(size_t) 3; }
+__host__ __device__ constexpr size_t i8_bytes(int K) { return (size_t) K + (size_t) (K / 32) * 4; }
+
+
+// (AMD port) the F32 token path's sub-block dots (gsq_sub32_dot) with the weights decoded ONCE for several tokens (the
+// verify window's grouped experts): gsq_f8 keeps a sub-block's weight words, sign bytes and scales; gsq_f8_dot is
+// gsq_sub32_dot's float expression for each type on them, term for term - each token's sum the token path's bits.
+struct GsqF8 {
+    uint32_t w[8];
+    uint32_t sg[4];
+    float s0, s1;
+    int aux;
+};
+template <int TY>
+__device__ __forceinline__ void gsq_f8(const uint8_t* w, int sb, GsqF8& o) {
+    if constexpr (TY == kIQ4_NL) {
+        const uint8_t* b = w + (size_t) sb * 18;
+        o.s0 = half_bits_to_float((uint16_t) gsq_ld2u(b));
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t q = gsq_ld4u(b + 2 + 4 * k);
+            o.w[k] = iq4nl_lut4(q, false), o.w[4 + k] = iq4nl_lut4(q, true);
+        }
+    } else if constexpr (TY == kIQ4_XS) {
+        const uint8_t* b = w + (size_t) (sb >> 3) * 136;
+        const int ib = sb & 7;
+        const uint32_t h = __ldg((const uint32_t*) b), sl = __ldg((const uint32_t*) (b + 4));
+        o.s0 = half_bits_to_float((uint16_t) (h & 0xFFFFu));
+        o.s1 = (float) (((int) ((sl >> (4 * ib)) & 0xFu) | (int) (((h >> (16 + 2 * ib)) & 3u) << 4)) - 32);
+        const uint32_t* q = (const uint32_t*) (b + 8 + 16 * ib);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t ww = __ldg(q + k);
+            o.w[k] = iq4nl_lut4(ww, false), o.w[4 + k] = iq4nl_lut4(ww, true);
+        }
+    } else if constexpr (TY == kIQ3_XXS) {
+        const uint8_t* b = w + (size_t) (sb >> 3) * 98;
+        const int ib32 = sb & 7;
+        o.s0 = half_bits_to_float(__ldg((const uint16_t*) b));
+        const uint16_t* qs = (const uint16_t*) (b + 2 + 8 * ib32);
+        const uint16_t* sp = (const uint16_t*) (b + 66 + 4 * ib32);
+        const uint32_t aux = (uint32_t) __ldg(sp) | ((uint32_t) __ldg(sp + 1) << 16);
+        o.aux = (int) (aux >> 28);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t qq = __ldg(qs + l);
+            o.w[2 * l] = __ldg(d_iq3xxs_grid + (qq & 0xFFu)), o.w[2 * l + 1] = __ldg(d_iq3xxs_grid + (qq >> 8));
+            o.sg[l] = iq_signs8((aux >> (7 * l)) & 127u);
+        }
+    } else if constexpr (TY == kIQ1_S) {
+        const uint8_t* b = w + (size_t) (sb >> 3) * 50;
+        const int ib = sb & 7;
+        const uint32_t q = gsq_ld4u(b + 2 + 4 * ib), h = gsq_ld2u(b + 34 + 2 * ib);
+        o.s0 = half_bits_to_float((uint16_t) gsq_ld2u(b)) * (float) (2 * (int) ((h >> 12) & 7u) + 1);
+        o.s1 = (h & 0x8000u) ? -0.125f : 0.125f;
+#pragma unroll
+        for (int l = 0; l < 4; ++l)
+            o.w[l] = __ldg(ik2_grid::dev::iq1s_grid_gpu + (((q >> (8 * l)) & 0xFFu) | (((h >> (3 * l)) & 7u) << 8)));
+    } else if constexpr (TY == kIQ2_XXS) {
+        const uint8_t* b = w + (size_t) (sb >> 3) * 66;
+        const uint8_t* q = b + 2 + 8 * (sb & 7);
+        const uint32_t qw = gsq_ld4u(q), aux = gsq_ld4u(q + 4);
+        o.s0 = half_bits_to_float((uint16_t) gsq_ld2u(b));
+        o.aux = (int) (aux >> 28);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint64_t g = iq2xxs_grid_at((int) ((qw >> (8 * l)) & 0xFFu));
+            o.w[2 * l] = (uint32_t) g, o.w[2 * l + 1] = (uint32_t) (g >> 32);
+            o.sg[l] = iq_signs8((aux >> (7 * l)) & 127u);
+        }
+    } else if constexpr (TY == kIQ2_XS || TY == kIQ2_S) {
+        constexpr bool xs = TY == kIQ2_XS;
+        const uint8_t* b = w + (size_t) (sb >> 3) * (xs ? 74 : 82);
+        const int ib = sb & 7;
+        const uint8_t* q = b + 2 + (xs ? 8 * ib : 4 * ib);
+        o.aux = (int) b[xs ? 66 + ib : 74 + ib];
+        o.s0 = half_bits_to_float((uint16_t) gsq_ld2u(b));
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            uint64_t g;
+            if constexpr (xs) {
+                const uint32_t q16 = (uint32_t) q[2 * l] | ((uint32_t) q[2 * l + 1] << 8);
+                g = iq2xs_grid_at((int) (q16 & 511u));
+                o.sg[l] = iq_signs8(q16 >> 9);
+            } else {
+                g = iq2s_grid_at((int) q[l] | (int) (((uint32_t) b[66 + ib] << (8 - 2 * l)) & 0x300u));
+                o.sg[l] = b[34 + 4 * ib + l];
+            }
+            o.w[2 * l] = (uint32_t) g, o.w[2 * l + 1] = (uint32_t) (g >> 32);
+        }
+    } else if constexpr (TY == kIQ3_S) {
+        const uint8_t* b = w + (size_t) (sb >> 3) * 110;
+        const int ib = sb & 7;
+        const uint8_t* q = b + 2 + 8 * ib;
+        const uint32_t h = b[66 + ib];
+        o.s0 = half_bits_to_float((uint16_t) gsq_ld2u(b)) * (float) (1 + 2 * ((b[106 + (ib >> 1)] >> (4 * (ib & 1))) & 0xF));
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            o.w[2 * l] = iq3s_grid_at((int) q[2 * l] | (int) ((h << (8 - 2 * l)) & 256u));
+            o.w[2 * l + 1] = iq3s_grid_at((int) q[2 * l + 1] | (int) ((h << (7 - 2 * l)) & 256u));
+            o.sg[l] = b[74 + 4 * ib + l];
+        }
+    } else {   // Q2_0
+        const uint8_t* b = w + (size_t) (sb >> 1) * 18;
+        const uint8_t* q = b + 2 + 8 * (sb & 1);
+        o.w[0] = gsq_ld4u(q), o.w[1] = gsq_ld4u(q + 4);
+        o.s0 = half_bits_to_float((uint16_t) gsq_ld2u(b));
+    }
+}
+template <int TY>
+__device__ __forceinline__ float gsq_f8_dot(const GsqF8& o, const float4 (&xv)[8]) {
+    if constexpr (TY == kIQ4_NL || TY == kIQ4_XS) {
+        float a = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) a += dot_u32_f4(o.w[k], xv[k]) + dot_u32_f4(o.w[4 + k], xv[4 + k]);
+        if constexpr (TY == kIQ4_NL) return o.s0 * a;
+        else return o.s0 * o.s1 * a;
+    } else if constexpr (TY == kIQ3_XXS || TY == kIQ2_XXS || TY == kIQ3_S) {
+        float a = 0.0f;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) a += sdot4_u8(o.w[2 * l], o.sg[l], xv[2 * l]) + sdot4_u8(o.w[2 * l + 1], o.sg[l] >> 4, xv[2 * l + 1]);
+        if constexpr (TY == kIQ3_XXS) return o.s0 * (0.5f + (float) o.aux) * 0.5f * a;
+        else if constexpr (TY == kIQ2_XXS) return o.s0 * (0.5f + (float) o.aux) * 0.25f * a;
+        else return o.s0 * a;
+    } else if constexpr (TY == kIQ2_XS || TY == kIQ2_S) {
+        float a0 = 0.0f, a1 = 0.0f;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const float v = sdot4_u8(o.w[2 * l], o.sg[l], xv[2 * l]) + sdot4_u8(o.w[2 * l + 1], o.sg[l] >> 4, xv[2 * l + 1]);
+            (l < 2 ? a0 : a1) += v;
+        }
+        const uint32_t sc = (uint32_t) o.aux;
+        return o.s0 * 0.25f * ((0.5f + (float) (sc & 15)) * a0 + (0.5f + (float) (sc >> 4)) * a1);
+    } else if constexpr (TY == kIQ1_S) {
+        float a = 0.0f;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) a += gsq_iq1_dot4(o.w[l], o.s1, xv[2 * l]) + gsq_iq1_dot4(o.w[l] >> 4, o.s1, xv[2 * l + 1]);
+        return o.s0 * a;
+    } else {   // Q2_0
+        float a = 0.0f;
+#pragma unroll
+        for (int k4 = 0; k4 < 8; ++k4) {
+            const uint32_t by = ((k4 < 4 ? o.w[0] : o.w[1]) >> (8 * (k4 & 3))) & 0xFFu;
+            const float4 x = xv[k4];
+            a += (float) ((int) (by & 3u) - 1) * x.x + (float) ((int) ((by >> 2) & 3u) - 1) * x.y +
+                 (float) ((int) ((by >> 4) & 3u) - 1) * x.z + (float) ((int) (by >> 6) - 1) * x.w;
+        }
+        return o.s0 * a;
+    }
+}
+// (AMD port) a grid type's table, in bytes (0: none - IQ4_NL / IQ4_XS / Q2_0 decode without one), and its device
+// copy: the token kernels copy it into shared memory once a block (IK2_GRID_LDS=0: read with __ldg as before)
+template <int TY>
+__host__ __device__ constexpr int gsq_grid_bytes() {
+    return TY == kIQ3_XXS ? 256 * 4 : TY == kIQ3_S ? 512 * 4 : TY == kIQ2_XXS ? 256 * 8 : TY == kIQ2_XS ? 512 * 8
+         : TY == kIQ2_S ? 1024 * 8 : TY == kIQ1_S ? 2048 * 4 : 0;
+}
+template <int TY>
+__device__ __forceinline__ const uint32_t* gsq_grid_src() {
+    if constexpr (TY == kIQ3_XXS) return d_iq3xxs_grid;
+    else if constexpr (TY == kIQ3_S) return (const uint32_t*) ik2_grid::dev::iq3s_grid;
+    else if constexpr (TY == kIQ2_XXS) return (const uint32_t*) ik2_grid::dev::iq2xxs_grid;
+    else if constexpr (TY == kIQ2_XS) return (const uint32_t*) ik2_grid::dev::iq2xs_grid;
+    else if constexpr (TY == kIQ2_S) return (const uint32_t*) ik2_grid::dev::iq2s_grid;
+    else if constexpr (TY == kIQ1_S) return (const uint32_t*) ik2_grid::dev::iq1s_grid_gpu;
+    else return nullptr;
+}
+// the table into shared memory at dst (the block's threads; no barrier - the caller's __syncthreads covers it)
+template <int TY>
+__device__ __forceinline__ const void* gsq_grid_lds(void* dst, bool on) {
+    if constexpr (gsq_grid_bytes<TY>() == 0) {
+        return nullptr;
+    } else {
+        if (!on) return nullptr;
+        const uint32_t* src = gsq_grid_src<TY>();
+        uint32_t* d = (uint32_t*) dst;
+        for (int i = threadIdx.x; i < gsq_grid_bytes<TY>() / 4; i += blockDim.x) d[i] = __ldg(src + i);
+        return dst;
+    }
+}
+template <int TY, bool LG = false>
+__device__ float row_dot_gsq(const uint8_t* w, const float* xs, int K, const void* lg = nullptr) {
     const int lane = threadIdx.x & 31;
     float acc = 0.0f;
     for (int sb = lane; sb < K / 32; sb += 32) {
         float4 xv[8];
         load_xv8(xs + sb * 36, xv);
-        acc += gsq_sub32_dot<TY>(w, sb, xv);
+        if constexpr (LG) acc += gsq_sub32_dot<TY>(w, sb, xv, lg);
+        else acc += gsq_sub32_dot<TY>(w, sb, xv);
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
@@ -3506,15 +4017,29 @@ __global__ void experts_gate_up_kernel(const uint8_t* const* blob, const int* to
     }
 }
 
-template <int WARPS, int ROWS, int TY = -1>   // (AMD port: TY >= 0 gate and up of that type alone)
+// (AMD port) MODE (compile time, so the default kernel stays as lean as before): 0 F32 dots, grids read with __ldg;
+// 1 F32 dots, grids in LDS (IK2_GRID_LDS=1); 2 int8 dots (IK2_TOK_I8=1)
+template <int WARPS, int ROWS, int TY = -1, int MODE = 0>   // (AMD port: TY >= 0 gate and up of that type alone)
 __global__ void experts_gate_up_swiglu_kernel(const uint8_t* const* blob, const int* tok, int ty_gate_rt, int ty_up_rt,
                                               size_t eb0, const float* x, int C, int F, size_t rb_gate, size_t rb_up,
                                               const float* sg, const float* su, float gcap, float ucap, uint16_t* h,
                                               const int* orow, int h_ld) {
+    constexpr bool i8 = MODE == 2, grid_lds = MODE == 1;
     const int ty_gate = TY >= 0 ? TY : ty_gate_rt, ty_up = TY >= 0 ? TY : ty_up_rt;
     extern __shared__ float xs[];
     const int s = blockIdx.y;
     load_xs_f32(x + (size_t) tok[s] * C, C, xs);
+    const void* lg = nullptr;
+    int8_t* qx = (int8_t*) (xs + i8_off_floats(C));
+    float* dx = (float*) (qx + C);
+    if constexpr (tok_fast_type(TY)) {
+        if constexpr (i8) {
+            __syncthreads();
+            i8_quant_xs(xs, C, qx, dx);
+        } else {
+            lg = gsq_grid_lds<TY>(xs + ((xp_floats(C) + 1) & ~(size_t) 1), grid_lds);
+        }
+    }
     __syncthreads();
     const int warp = threadIdx.x >> 5;
     const uint8_t* bl = blob[s];
@@ -3525,8 +4050,13 @@ __global__ void experts_gate_up_swiglu_kernel(const uint8_t* const* blob, const 
         if (r >= F) break;
         float vg, vu;
         if constexpr (tok_fast_type(TY)) {
-            vg = row_dot_gsq<TY>(bl + (size_t) r * rb_gate, xs, C);
-            vu = row_dot_gsq<TY>(bl + eb0 + (size_t) r * rb_up, xs, C);
+            if constexpr (i8) {
+                vg = row_dot_i8<TY>(bl + (size_t) r * rb_gate, qx, dx, C);
+                vu = row_dot_i8<TY>(bl + eb0 + (size_t) r * rb_up, qx, dx, C);
+            } else {
+                vg = row_dot_gsq<TY, grid_lds>(bl + (size_t) r * rb_gate, xs, C, lg);
+                vu = row_dot_gsq<TY, grid_lds>(bl + eb0 + (size_t) r * rb_up, xs, C, lg);
+            }
         } else if (ty_gate == ty_up) {
             row_dot_pair(ty_gate, bl + (size_t) r * rb_gate, bl + eb0 + (size_t) r * rb_up, xs, C, vg, vu);
         } else {
@@ -3541,13 +4071,25 @@ __global__ void experts_gate_up_swiglu_kernel(const uint8_t* const* blob, const 
     }
 }
 
-template <int WARPS, int ROWS, int TY = -1>   // (AMD port: TY >= 0 a kernel for that type alone - fewer VGPRs)
+template <int WARPS, int ROWS, int TY = -1, int MODE = 0>   // (AMD port: TY >= 0 a kernel for that type alone - fewer VGPRs)
 __global__ void experts_down_kernel(const uint8_t* const* blob, int ty_down_rt, size_t off_down, const uint16_t* h,
                                     int C, int F, size_t rb_down, float* y) {
+    constexpr bool i8 = MODE == 2, grid_lds = MODE == 1;
     const int ty_down = TY >= 0 ? TY : ty_down_rt;
     extern __shared__ float xs[];
     const int s = blockIdx.y;
     load_xs_f16(h + (size_t) s * F, F, xs);
+    const void* lg = nullptr;
+    int8_t* qx = (int8_t*) (xs + i8_off_floats(F));
+    float* dx = (float*) (qx + F);
+    if constexpr (tok_fast_type(TY)) {
+        if constexpr (i8) {
+            __syncthreads();
+            i8_quant_xs(xs, F, qx, dx);
+        } else {
+            lg = gsq_grid_lds<TY>(xs + ((xp_floats(F) + 1) & ~(size_t) 1), grid_lds);
+        }
+    }
     __syncthreads();
     const int warp = threadIdx.x >> 5;
     const uint8_t* w = blob[s] + off_down;
@@ -3557,8 +4099,13 @@ __global__ void experts_down_kernel(const uint8_t* const* blob, int ty_down_rt, 
         if (j + 1 < ROWS && row + 1 < C) {
             float v0, v1;
             if constexpr (tok_fast_type(TY)) {
-                v0 = row_dot_gsq<TY>(w + (size_t) row * rb_down, xs, F);
-                v1 = row_dot_gsq<TY>(w + (size_t) (row + 1) * rb_down, xs, F);
+                if constexpr (i8) {
+                    v0 = row_dot_i8<TY>(w + (size_t) row * rb_down, qx, dx, F);
+                    v1 = row_dot_i8<TY>(w + (size_t) (row + 1) * rb_down, qx, dx, F);
+                } else {
+                    v0 = row_dot_gsq<TY, grid_lds>(w + (size_t) row * rb_down, xs, F, lg);
+                    v1 = row_dot_gsq<TY>(w + (size_t) (row + 1) * rb_down, xs, F, lg);
+                }
             } else {
                 row_dot_2(ty_down, w + (size_t) row * rb_down, w + (size_t) (row + 1) * rb_down, xs, F, v0, v1);
             }
@@ -3569,7 +4116,8 @@ __global__ void experts_down_kernel(const uint8_t* const* blob, int ty_down_rt, 
             j += 2;
         } else {
             float v;
-            if constexpr (tok_fast_type(TY)) v = row_dot_gsq<TY>(w + (size_t) row * rb_down, xs, F);
+            if constexpr (tok_fast_type(TY))
+            { if constexpr (i8) v = row_dot_i8<TY>(w + (size_t) row * rb_down, qx, dx, F); else v = row_dot_gsq<TY, grid_lds>(w + (size_t) row * rb_down, xs, F, lg); }
             else v = row_dot(ty_down, w + (size_t) row * rb_down, xs, F);
             if ((threadIdx.x & 31) == 0) y[(size_t) s * C + row] = v;
             j += 1;
@@ -4326,6 +4874,615 @@ __device__ __forceinline__ void experts_down_g_run(const uint8_t* w, const int* 
     }
 }
 
+// (AMD port) the verify window's grouped experts on the token kernels' compile-time types: an expert's group of
+// tokens (up to kGroupMax) in chunks of NC rows of x in shared memory; each token's dot is row_dot_gsq's, the token
+// path's own arithmetic, so a window's outputs are bit-identical to its tokens one at a time.  The expert's rows are
+// read from memory once per chunk (the chunk's other tokens hit the cache).
+template <int TY, int NC>
+__global__ void experts_gate_up_swiglu_gfast_kernel(const uint8_t* const* blob, const int* n, const int* tok,
+                                                    const int* orow, size_t eb0, const float* x, int C, int F,
+                                                    size_t rb_gate, size_t rb_up, const float* sg, const float* su,
+                                                    float gcap, float ucap, uint16_t* h) {
+    extern __shared__ float xs[];
+    const int g = blockIdx.y, ng = n[g];
+    if (ng <= 0) return;
+    const uint8_t* bl = blob[g];
+    const int* tok_g = tok + g * kGroupMax;
+    const int* orow_g = orow + g * kGroupMax;
+    const int warp = threadIdx.x >> 5;
+    const size_t xf = xp_floats(C);
+    for (int c0 = 0; c0 < ng; c0 += NC) {
+        const int nc = min(NC, ng - c0);
+        if (c0) __syncthreads();
+        for (int t = 0; t < nc; ++t) load_xs_f32(x + (size_t) tok_g[c0 + t] * C, C, xs + t * xf);
+        __syncthreads();
+        for (int j = 0; j < kGroupSwigluRows; ++j) {
+            const int r = (blockIdx.x * kGroupWarps + warp) * kGroupSwigluRows + j;
+            if (r >= F) break;
+            for (int t = 0; t < nc; ++t) {
+                const float vg = row_dot_gsq<TY>(bl + (size_t) r * rb_gate, xs + t * xf, C);
+                const float vu = row_dot_gsq<TY>(bl + eb0 + (size_t) r * rb_up, xs + t * xf, C);
+                if ((threadIdx.x & 31) == 0) {
+                    const int ro = orow_g[c0 + t];
+                    const float gg = vg * (sg ? sg[ro] : 1.0f), u = vu * (su ? su[ro] : 1.0f);
+                    h[(size_t) ro * F + r] =
+                        f2h(gcap * tanhf(gg / gcap) * (1.0f / (1.0f + expf(-gg))) * ucap * tanhf(u / ucap));
+                }
+            }
+        }
+    }
+}
+template <int TY, int NC>
+__global__ void experts_down_gfast_kernel(const uint8_t* const* blob, const int* n, const int* orow, size_t off_down,
+                                          const uint16_t* h, int C, int F, size_t rb_down, float* y) {
+    extern __shared__ float xs[];
+    const int g = blockIdx.y, ng = n[g];
+    if (ng <= 0) return;
+    const uint8_t* w = blob[g] + off_down;
+    const int* orow_g = orow + g * kGroupMax;
+    const int warp = threadIdx.x >> 5;
+    const size_t xf = xp_floats(F);
+    for (int c0 = 0; c0 < ng; c0 += NC) {
+        const int nc = min(NC, ng - c0);
+        if (c0) __syncthreads();
+        for (int t = 0; t < nc; ++t) load_xs_f16(h + (size_t) orow_g[c0 + t] * F, F, xs + t * xf);
+        __syncthreads();
+        for (int j = 0; j < kGroupRows; ++j) {
+            const int row = (blockIdx.x * kGroupWarps + warp) * kGroupRows + j;
+            if (row >= C) break;
+            for (int t = 0; t < nc; ++t) {
+                const float v = row_dot_gsq<TY>(w + (size_t) row * rb_down, xs + t * xf, F);
+                if ((threadIdx.x & 31) == 0) y[(size_t) orow_g[c0 + t] * C + row] = v;
+            }
+        }
+    }
+}
+
+#ifdef IK2_HIP
+// (AMD port) the verify window's grouped NVFP4 experts on the token kernels' packed FP16 dots (experts_gate_up_nv_kernel's
+// arithmetic for each token): an expert's group of tokens, NC at a time, their inputs in LDS (gate / up: FP16 hi + lo
+// of the F32 input; down: the FP16 hidden), each weight sub-block's codes and scale read once for all of them.
+template <int NC>
+__global__ void experts_gate_up_nv_g_kernel(const uint8_t* const* blob, const int* n, const int* tok, const int* orow,
+                                            size_t eb0, const float* x, int C, int F, size_t rb, const float* sg,
+                                            const float* su, float gcap, float ucap, uint16_t* h) {
+    extern __shared__ uint4 gxs4[];   // NC x ([C / 8] hi, [C / 8] lo)
+    const int g = blockIdx.y, ng = n[g];
+    if (ng <= 0) return;
+    const uint8_t* bl = blob[g];
+    const int* tok_g = tok + g * kGroupMax;
+    const int* orow_g = orow + g * kGroupMax;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nsub = C / 16;
+    for (int c0 = 0; c0 < ng; c0 += NC) {
+        const int nc = min(NC, ng - c0);
+        if (c0) __syncthreads();
+        for (int t = 0; t < nc; ++t) {
+            uint16_t* xhi = (uint16_t*) (gxs4 + (size_t) t * (C / 4));
+            uint16_t* xlo = xhi + C;
+            const float* xr = x + (size_t) tok_g[c0 + t] * C;
+            for (int i = threadIdx.x; i < C; i += blockDim.x) {
+                const float v = xr[i];
+                const _Float16 hi = (_Float16) v;
+                const _Float16 lo = (_Float16) (v - (float) hi);
+                xhi[i] = __builtin_bit_cast(uint16_t, hi);
+                xlo[i] = __builtin_bit_cast(uint16_t, lo);
+            }
+        }
+        __syncthreads();
+        for (int j = 0; j < kGroupSwigluRows; ++j) {
+            const int r = (blockIdx.x * kGroupWarps + warp) * kGroupSwigluRows + j;
+            if (r >= F) break;
+            const uint8_t* wg = bl + (size_t) r * rb;
+            const uint8_t* wu = bl + eb0 + (size_t) r * rb;
+            float ag[NC], au[NC];
+#pragma unroll
+            for (int t = 0; t < NC; ++t) ag[t] = au[t] = 0.0f;
+            for (int sb = lane; sb < nsub; sb += 32) {
+                const size_t bo = (size_t) (sb >> 2) * 36;
+                const int sub = sb & 3;
+                const float dg = ue4m3((uint8_t) (__ldg((const uint32_t*) (wg + bo)) >> (8 * sub)));
+                const float du = ue4m3((uint8_t) (__ldg((const uint32_t*) (wu + bo)) >> (8 * sub)));
+                const uint2 cg = __ldg((const uint2*) (wg + bo + 4 + sub * 8));
+                const uint2 cu = __ldg((const uint2*) (wu + bo + 4 + sub * 8));
+#pragma unroll
+                for (int t = 0; t < NC; ++t) {
+                    if (t >= nc) break;
+                    const uint4* hi4 = gxs4 + (size_t) t * (C / 4);
+                    const uint4* lo4 = hi4 + C / 8;
+                    const uint4 ha = hi4[2 * sb], hb = hi4[2 * sb + 1], la = lo4[2 * sb], lb = lo4[2 * sb + 1];
+                    ag[t] = fmaf(dg, nv_sub_dot2(cg.x, cg.y, ha, hb) + nv_sub_dot2(cg.x, cg.y, la, lb), ag[t]);
+                    au[t] = fmaf(du, nv_sub_dot2(cu.x, cu.y, ha, hb) + nv_sub_dot2(cu.x, cu.y, la, lb), au[t]);
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < NC; ++t) {
+                if (t >= nc) break;
+                const float a = wsum(ag[t]), b = wsum(au[t]);
+                if (lane == 0) {
+                    const int ro = orow_g[c0 + t];
+                    const float gg = a * (sg ? sg[ro] : 1.0f), u = b * (su ? su[ro] : 1.0f);
+                    h[(size_t) ro * F + r] = f2h(gcap * tanhf(gg / gcap) * (1.0f / (1.0f + expf(-gg))) * ucap * tanhf(u / ucap));
+                }
+            }
+        }
+    }
+}
+template <int NC>
+__global__ void experts_down_nv_g_kernel(const uint8_t* const* blob, const int* n, const int* orow, size_t off_down,
+                                         const uint16_t* hid, int C, int F, size_t rb, float* y) {
+    extern __shared__ uint4 gxs4[];   // NC x [F / 8] (the hidden rows, FP16)
+    const int g = blockIdx.y, ng = n[g];
+    if (ng <= 0) return;
+    const uint8_t* w = blob[g] + off_down;
+    const int* orow_g = orow + g * kGroupMax;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nsub = F / 16;
+    for (int c0 = 0; c0 < ng; c0 += NC) {
+        const int nc = min(NC, ng - c0);
+        if (c0) __syncthreads();
+        for (int t = 0; t < nc; ++t) {
+            const uint4* src = (const uint4*) (hid + (size_t) orow_g[c0 + t] * F);
+            for (int i = threadIdx.x; i < F / 8; i += blockDim.x) gxs4[(size_t) t * (F / 8) + i] = src[i];
+        }
+        __syncthreads();
+        for (int j = 0; j < kGroupRows; ++j) {
+            const int row = (blockIdx.x * kGroupWarps + warp) * kGroupRows + j;
+            if (row >= C) break;
+            const uint8_t* w0 = w + (size_t) row * rb;
+            float a[NC];
+#pragma unroll
+            for (int t = 0; t < NC; ++t) a[t] = 0.0f;
+            for (int sb = lane; sb < nsub; sb += 32) {
+                const size_t bo = (size_t) (sb >> 2) * 36;
+                const int sub = sb & 3;
+                const float d0 = ue4m3((uint8_t) (__ldg((const uint32_t*) (w0 + bo)) >> (8 * sub)));
+                const uint2 c = __ldg((const uint2*) (w0 + bo + 4 + sub * 8));
+#pragma unroll
+                for (int t = 0; t < NC; ++t) {
+                    if (t >= nc) break;
+                    const uint4* xs = gxs4 + (size_t) t * (F / 8);
+                    a[t] = fmaf(d0, nv_sub_dot2(c.x, c.y, xs[2 * sb], xs[2 * sb + 1]), a[t]);
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < NC; ++t) {
+                if (t >= nc) break;
+                const float v = wsum(a[t]);
+                if (lane == 0) y[(size_t) orow_g[c0 + t] * C + row] = v;
+            }
+        }
+    }
+}
+#endif
+
+// (AMD port) the verify window's grouped experts on int8 dots with each weight sub-block decoded once for the group's
+// tokens (gsq_w8): an expert's tokens, NC at a time, quantized once into LDS (i8_quant_xs, as the token kernels);
+// every token's sum the int8 token path's (row_dot_i8) bit for bit.  IK2_GI8M=0: experts_*_gfast(_i8) as before.
+template <int TY, int NC>
+__device__ __forceinline__ void row_dot_i8_multi(const uint8_t* w, const int8_t* qx0, size_t qstride, int nc, int K,
+                                                 float (&out)[NC]) {
+    const int lane = threadIdx.x & 31;
+    float acc[NC];
+#pragma unroll
+    for (int t = 0; t < NC; ++t) acc[t] = 0.0f;
+    for (int sb = lane; sb < K / 32; sb += 32) {
+        GsqW8 o;
+        gsq_w8<TY>(w, sb, o);
+#pragma unroll
+        for (int t = 0; t < NC; ++t) {
+            if (t >= nc) break;
+            const int8_t* qx = qx0 + (size_t) t * qstride;
+            const float* dx = (const float*) (qx + K);
+            const int4 a = *(const int4*) (qx + sb * 32), c = *(const int4*) (qx + sb * 32 + 16);
+            const int xq[8] = {a.x, a.y, a.z, a.w, c.x, c.y, c.z, c.w};
+            acc[t] += gsq_w8_dot<TY>(o, xq) * dx[sb];
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NC; ++t) {
+        float v = acc[t];
+#pragma unroll
+        for (int ofs = 16; ofs > 0; ofs >>= 1) v += __shfl_xor_sync(0xffffffffu, v, ofs);
+        out[t] = v;
+    }
+}
+template <int TY, int NC>
+__global__ void experts_gate_up_swiglu_gi8m_kernel(const uint8_t* const* blob, const int* n, const int* tok,
+                                                   const int* orow, size_t eb0, const float* x, int C, int F,
+                                                   size_t rb_gate, size_t rb_up, const float* sg, const float* su,
+                                                   float gcap, float ucap, uint16_t* h) {
+    extern __shared__ float xs[];
+    const int g = blockIdx.y, ng = n[g];
+    if (ng <= 0) return;
+    const uint8_t* bl = blob[g];
+    const int* tok_g = tok + g * kGroupMax;
+    const int* orow_g = orow + g * kGroupMax;
+    const int warp = threadIdx.x >> 5;
+    const size_t qs = (i8_bytes(C) + 15) & ~(size_t) 15;
+    int8_t* qx0 = (int8_t*) (xs + i8_off_floats(C));
+    for (int c0 = 0; c0 < ng; c0 += NC) {
+        const int nc = min(NC, ng - c0);
+        for (int t = 0; t < nc; ++t) {
+            __syncthreads();
+            load_xs_f32(x + (size_t) tok_g[c0 + t] * C, C, xs);
+            __syncthreads();
+            int8_t* qx = qx0 + (size_t) t * qs;
+            i8_quant_xs(xs, C, qx, (float*) (qx + C));
+        }
+        __syncthreads();
+        for (int j = 0; j < kGroupSwigluRows; ++j) {
+            const int r = (blockIdx.x * kGroupWarps + warp) * kGroupSwigluRows + j;
+            if (r >= F) break;
+            float vg[NC], vu[NC];
+            row_dot_i8_multi<TY, NC>(bl + (size_t) r * rb_gate, qx0, qs, nc, C, vg);
+            row_dot_i8_multi<TY, NC>(bl + eb0 + (size_t) r * rb_up, qx0, qs, nc, C, vu);
+            if ((threadIdx.x & 31) == 0)
+                for (int t = 0; t < nc; ++t) {
+                    const int ro = orow_g[c0 + t];
+                    const float gg = vg[t] * (sg ? sg[ro] : 1.0f), u = vu[t] * (su ? su[ro] : 1.0f);
+                    h[(size_t) ro * F + r] = f2h(gcap * tanhf(gg / gcap) * (1.0f / (1.0f + expf(-gg))) * ucap * tanhf(u / ucap));
+                }
+        }
+    }
+}
+template <int TY, int NC>
+__global__ void experts_down_gi8m_kernel(const uint8_t* const* blob, const int* n, const int* orow, size_t off_down,
+                                         const uint16_t* hid, int C, int F, size_t rb_down, float* y) {
+    extern __shared__ float xs[];
+    const int g = blockIdx.y, ng = n[g];
+    if (ng <= 0) return;
+    const uint8_t* w = blob[g] + off_down;
+    const int* orow_g = orow + g * kGroupMax;
+    const int warp = threadIdx.x >> 5;
+    const size_t qs = (i8_bytes(F) + 15) & ~(size_t) 15;
+    int8_t* qx0 = (int8_t*) (xs + i8_off_floats(F));
+    for (int c0 = 0; c0 < ng; c0 += NC) {
+        const int nc = min(NC, ng - c0);
+        for (int t = 0; t < nc; ++t) {
+            __syncthreads();
+            load_xs_f16(hid + (size_t) orow_g[c0 + t] * F, F, xs);
+            __syncthreads();
+            int8_t* qx = qx0 + (size_t) t * qs;
+            i8_quant_xs(xs, F, qx, (float*) (qx + F));
+        }
+        __syncthreads();
+        for (int j = 0; j < kGroupRows; ++j) {
+            const int row = (blockIdx.x * kGroupWarps + warp) * kGroupRows + j;
+            if (row >= C) break;
+            float v[NC];
+            row_dot_i8_multi<TY, NC>(w + (size_t) row * rb_down, qx0, qs, nc, F, v);
+            if ((threadIdx.x & 31) == 0)
+                for (int t = 0; t < nc; ++t) y[(size_t) orow_g[c0 + t] * C + row] = v[t];
+        }
+    }
+}
+
+// (AMD port) the window's input rows quantized once (i8_quant_xs's arithmetic, a thread a 32-value sub-block): out row r
+// at out + r * qs, K int8 then K / 32 F32 scales.  f16: the rows are FP16 (the experts' hidden).
+__global__ void i8_quant_rows_kernel(const void* src, bool f16, int K, int8_t* out, size_t qs) {
+    const int r = blockIdx.x;
+    int8_t* qx = out + (size_t) r * qs;
+    float* dx = (float*) (qx + K);
+    for (int sb = threadIdx.x; sb < K / 32; sb += blockDim.x) {
+        float x[32];
+        if (f16) {
+            const uint16_t* hp = (const uint16_t*) src + (size_t) r * K + sb * 32;
+#pragma unroll
+            for (int j = 0; j < 32; ++j) x[j] = h2f(hp[j]);
+        } else {
+            const float* fp = (const float*) src + (size_t) r * K + sb * 32;
+#pragma unroll
+            for (int j = 0; j < 32; ++j) x[j] = fp[j];
+        }
+        float amax = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) amax = fmaxf(amax, fabsf(x[j]));
+        const float d = amax / 127.0f, id = d > 0.0f ? 1.0f / d : 0.0f;
+        dx[sb] = d;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) qx[sb * 32 + j] = (int8_t) __float2int_rn(x[j] * id);
+    }
+}
+// the grouped kernels on those rows: an expert's tokens NC at a time, each sub-block decoded once (gsq_w8)
+template <int TY, int NC>
+__global__ void experts_gate_up_swiglu_gi8q_kernel(const uint8_t* const* blob, const int* n, const int* tok,
+                                                   const int* orow, size_t eb0, const int8_t* q, size_t qs, int C,
+                                                   int F, size_t rb_gate, size_t rb_up, const float* sg,
+                                                   const float* su, float gcap, float ucap, uint16_t* h) {
+    const int g = blockIdx.y, ng = n[g];
+    if (ng <= 0) return;
+    const uint8_t* bl = blob[g];
+    const int* tok_g = tok + g * kGroupMax;
+    const int* orow_g = orow + g * kGroupMax;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    for (int c0 = 0; c0 < ng; c0 += NC) {
+        const int nc = min(NC, ng - c0);
+        const int8_t* qx[NC];
+#pragma unroll
+        for (int t = 0; t < NC; ++t) qx[t] = q + (size_t) tok_g[c0 + (t < nc ? t : 0)] * qs;
+        for (int j = 0; j < kGroupSwigluRows; ++j) {
+            const int r = (blockIdx.x * kGroupWarps + warp) * kGroupSwigluRows + j;
+            if (r >= F) break;
+            const uint8_t* wg = bl + (size_t) r * rb_gate;
+            const uint8_t* wu = bl + eb0 + (size_t) r * rb_up;
+            float ag[NC], au[NC];
+#pragma unroll
+            for (int t = 0; t < NC; ++t) ag[t] = au[t] = 0.0f;
+            for (int sb = lane; sb < C / 32; sb += 32) {
+                GsqW8 og, ou;
+                gsq_w8<TY>(wg, sb, og);
+                gsq_w8<TY>(wu, sb, ou);
+#pragma unroll
+                for (int t = 0; t < NC; ++t) {
+                    if (t >= nc) break;
+                    const int4 a = *(const int4*) (qx[t] + sb * 32), c = *(const int4*) (qx[t] + sb * 32 + 16);
+                    const int xq[8] = {a.x, a.y, a.z, a.w, c.x, c.y, c.z, c.w};
+                    const float dxs = ((const float*) (qx[t] + C))[sb];
+                    ag[t] += gsq_w8_dot<TY>(og, xq) * dxs;
+                    au[t] += gsq_w8_dot<TY>(ou, xq) * dxs;
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < NC; ++t) {
+                if (t >= nc) break;
+                float a = ag[t], b = au[t];
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o), b += __shfl_xor_sync(0xffffffffu, b, o);
+                if (lane == 0) {
+                    const int ro = orow_g[c0 + t];
+                    const float gg = a * (sg ? sg[ro] : 1.0f), u = b * (su ? su[ro] : 1.0f);
+                    h[(size_t) ro * F + r] = f2h(gcap * tanhf(gg / gcap) * (1.0f / (1.0f + expf(-gg))) * ucap * tanhf(u / ucap));
+                }
+            }
+        }
+    }
+}
+template <int TY, int NC>
+__global__ void experts_down_gi8q_kernel(const uint8_t* const* blob, const int* n, const int* orow, size_t off_down,
+                                         const int8_t* q, size_t qs, int C, int F, size_t rb_down, float* y) {
+    const int g = blockIdx.y, ng = n[g];
+    if (ng <= 0) return;
+    const uint8_t* w = blob[g] + off_down;
+    const int* orow_g = orow + g * kGroupMax;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    for (int c0 = 0; c0 < ng; c0 += NC) {
+        const int nc = min(NC, ng - c0);
+        const int8_t* qx[NC];
+#pragma unroll
+        for (int t = 0; t < NC; ++t) qx[t] = q + (size_t) orow_g[c0 + (t < nc ? t : 0)] * qs;
+        for (int j = 0; j < kGroupRows; ++j) {
+            const int row = (blockIdx.x * kGroupWarps + warp) * kGroupRows + j;
+            if (row >= C) break;
+            const uint8_t* w0 = w + (size_t) row * rb_down;
+            float acc[NC];
+#pragma unroll
+            for (int t = 0; t < NC; ++t) acc[t] = 0.0f;
+            for (int sb = lane; sb < F / 32; sb += 32) {
+                GsqW8 o;
+                gsq_w8<TY>(w0, sb, o);
+#pragma unroll
+                for (int t = 0; t < NC; ++t) {
+                    if (t >= nc) break;
+                    const int4 a = *(const int4*) (qx[t] + sb * 32), c = *(const int4*) (qx[t] + sb * 32 + 16);
+                    const int xq[8] = {a.x, a.y, a.z, a.w, c.x, c.y, c.z, c.w};
+                    acc[t] += gsq_w8_dot<TY>(o, xq) * ((const float*) (qx[t] + F))[sb];
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < NC; ++t) {
+                if (t >= nc) break;
+                float v = acc[t];
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+                if (lane == 0) y[(size_t) orow_g[c0 + t] * C + row] = v;
+            }
+        }
+    }
+}
+
+// (AMD port) the verify window's grouped experts on the F32 token path's dots, each sub-block decoded once (gsq_f8)
+// for the group's tokens, NC at a time: each token's sum the token kernels' (row_dot_gsq) bit for bit.  x rows F32
+// (gate / up) or the FP16 hidden rows (down, converted as load_xs_f16 does).
+template <int TY, int NC, bool F16>
+__device__ __forceinline__ void row_dot_f8_multi(const uint8_t* w, const void* const (&xr)[NC], int nc, int K, float (&out)[NC]) {
+    const int lane = threadIdx.x & 31;
+    float acc[NC];
+#pragma unroll
+    for (int t = 0; t < NC; ++t) acc[t] = 0.0f;
+    for (int sb = lane; sb < K / 32; sb += 32) {
+        GsqF8 o;
+        gsq_f8<TY>(w, sb, o);
+#pragma unroll
+        for (int t = 0; t < NC; ++t) {
+            if (t >= nc) break;
+            float4 xv[8];
+            if constexpr (F16) {
+                const uint2* hp = (const uint2*) ((const uint16_t*) xr[t] + sb * 32);
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    const uint2 u = __ldg(hp + k);
+                    const float2 f0 = u32_to_f2(u.x), f1 = u32_to_f2(u.y);
+                    xv[k] = make_float4(f0.x, f0.y, f1.x, f1.y);
+                }
+            } else {
+                const float4* fp = (const float4*) ((const float*) xr[t] + sb * 32);
+#pragma unroll
+                for (int k = 0; k < 8; ++k) xv[k] = __ldg(fp + k);
+            }
+            acc[t] += gsq_f8_dot<TY>(o, xv);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NC; ++t) {
+        float v = acc[t];
+#pragma unroll
+        for (int ofs = 16; ofs > 0; ofs >>= 1) v += __shfl_xor_sync(0xffffffffu, v, ofs);
+        out[t] = v;
+    }
+}
+template <int TY, int NC>
+__global__ void experts_gate_up_swiglu_gf8_kernel(const uint8_t* const* blob, const int* n, const int* tok,
+                                                  const int* orow, size_t eb0, const float* x, int C, int F,
+                                                  size_t rb_gate, size_t rb_up, const float* sg, const float* su,
+                                                  float gcap, float ucap, uint16_t* h) {
+    const int g = blockIdx.y, ng = n[g];
+    if (ng <= 0) return;
+    const uint8_t* bl = blob[g];
+    const int* tok_g = tok + g * kGroupMax;
+    const int* orow_g = orow + g * kGroupMax;
+    const int warp = threadIdx.x >> 5;
+    for (int c0 = 0; c0 < ng; c0 += NC) {
+        const int nc = min(NC, ng - c0);
+        const void* xr[NC];
+#pragma unroll
+        for (int t = 0; t < NC; ++t) xr[t] = x + (size_t) tok_g[c0 + (t < nc ? t : 0)] * C;
+        for (int j = 0; j < kGroupSwigluRows; ++j) {
+            const int r = (blockIdx.x * kGroupWarps + warp) * kGroupSwigluRows + j;
+            if (r >= F) break;
+            float vg[NC], vu[NC];
+            row_dot_f8_multi<TY, NC, false>(bl + (size_t) r * rb_gate, xr, nc, C, vg);
+            row_dot_f8_multi<TY, NC, false>(bl + eb0 + (size_t) r * rb_up, xr, nc, C, vu);
+            if ((threadIdx.x & 31) == 0)
+                for (int t = 0; t < nc; ++t) {
+                    const int ro = orow_g[c0 + t];
+                    const float gg = vg[t] * (sg ? sg[ro] : 1.0f), u = vu[t] * (su ? su[ro] : 1.0f);
+                    h[(size_t) ro * F + r] = f2h(gcap * tanhf(gg / gcap) * (1.0f / (1.0f + expf(-gg))) * ucap * tanhf(u / ucap));
+                }
+        }
+    }
+}
+template <int TY, int NC>
+__global__ void experts_down_gf8_kernel(const uint8_t* const* blob, const int* n, const int* orow, size_t off_down,
+                                        const uint16_t* hid, int C, int F, size_t rb_down, float* y) {
+    const int g = blockIdx.y, ng = n[g];
+    if (ng <= 0) return;
+    const uint8_t* w = blob[g] + off_down;
+    const int* orow_g = orow + g * kGroupMax;
+    const int warp = threadIdx.x >> 5;
+    for (int c0 = 0; c0 < ng; c0 += NC) {
+        const int nc = min(NC, ng - c0);
+        const void* xr[NC];
+#pragma unroll
+        for (int t = 0; t < NC; ++t) xr[t] = hid + (size_t) orow_g[c0 + (t < nc ? t : 0)] * F;
+        for (int j = 0; j < kGroupRows; ++j) {
+            const int row = (blockIdx.x * kGroupWarps + warp) * kGroupRows + j;
+            if (row >= C) break;
+            float v[NC];
+            row_dot_f8_multi<TY, NC, true>(w + (size_t) row * rb_down, xr, nc, F, v);
+            if ((threadIdx.x & 31) == 0)
+                for (int t = 0; t < nc; ++t) y[(size_t) orow_g[c0 + t] * C + row] = v[t];
+        }
+    }
+}
+
+#ifdef IK2_HIP
+// (AMD port) the verify window's grouped NVFP4 experts on the token path's arithmetic (experts_pipe_kernel): gate / up
+// from the packed limbs (pack_limbs, once a window row in a pre-pass) with nv_limb_dot2's expression, down from the
+// FP16 hidden rows with its packed dot - each NVFP4 sub-block's codes and scale read and converted ONCE for all the
+// group's tokens (NC at a time): every token's sum the plain path's bit for bit.
+template <int NC>
+__global__ void experts_gate_up_nvl_g_kernel(const uint8_t* const* blob, const int* n, const int* tok, const int* orow,
+                                             size_t eb0, const NvInput* packed, int C, int F, const float* sg,
+                                             const float* su, float gcap, float ucap, uint16_t* h) {
+    const int g = blockIdx.y, ng = n[g];
+    if (ng <= 0) return;
+    const uint8_t* bl = blob[g];
+    const int* tok_g = tok + g * kGroupMax;
+    const int* orow_g = orow + g * kGroupMax;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nsub = C / 16, stride = C / 64 * 36;
+    for (int c0 = 0; c0 < ng; c0 += NC) {
+        const int nc = min(NC, ng - c0);
+        const NvInput* xp[NC];
+#pragma unroll
+        for (int t = 0; t < NC; ++t) xp[t] = packed + (size_t) tok_g[c0 + (t < nc ? t : 0)] * nsub;
+        for (int u = 0; u < 2; ++u) {
+            const int r = (blockIdx.x * kGroupWarps + warp) * 2 + u;
+            if (r >= F) break;
+            const uint8_t* row = bl + (size_t) r * stride;
+            const uint8_t* second = row + eb0;
+            float a[NC], b[NC];
+#pragma unroll
+            for (int t = 0; t < NC; ++t) a[t] = b[t] = 0.0f;
+            for (int sb = lane; sb < nsub; sb += 32) {
+                const uint8_t* ba = row + 36 * (sb / 4);
+                const uint8_t* bb = second + 36 * (sb / 4);
+                const uint2 wa = *(const uint2*) (ba + 4 + 8 * (sb % 4));
+                const uint2 wb = *(const uint2*) (bb + 4 + 8 * (sb % 4));
+                const float da = ue4m3(ba[sb % 4]), db = ue4m3(bb[sb % 4]);
+                int va[4], vb[4];
+                const uint32_t wda[2] = {wa.x, wa.y}, wdb[2] = {wb.x, wb.y};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    va[j] = nv_codes_i8(wda[j / 2] >> (16 * (j % 2)));
+                    vb[j] = nv_codes_i8(wdb[j / 2] >> (16 * (j % 2)));
+                }
+#pragma unroll
+                for (int t = 0; t < NC; ++t) {
+                    if (t >= nc) break;
+                    const NvInput z = xp[t][sb];
+                    int hi = 0, lo = 0, hi2 = 0, lo2 = 0;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        hi = __dp4a(va[j], z.high[j], hi), lo = __dp4a(va[j], z.low[j], lo);
+                        hi2 = __dp4a(vb[j], z.high[j], hi2), lo2 = __dp4a(vb[j], z.low[j], lo2);
+                    }
+                    a[t] += float(128 * hi + lo) * z.scale * da;
+                    b[t] += float(128 * hi2 + lo2) * z.scale * db;
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < NC; ++t) {
+                if (t >= nc) break;
+                const float aa = wsum(a[t]), bb2 = wsum(b[t]);
+                if (lane == 0) {
+                    const int ro = orow_g[c0 + t];
+                    const float gg = aa * (sg ? sg[ro] : 1.f), uu = bb2 * (su ? su[ro] : 1.f);
+                    h[(size_t) ro * F + r] = f2h(gcap * tanhf(gg / gcap) * (1.f / (1.f + expf(-gg))) * ucap * tanhf(uu / ucap));
+                }
+            }
+        }
+    }
+}
+template <int NC>
+__global__ void experts_down_nvl_g_kernel(const uint8_t* const* blob, const int* n, const int* orow, size_t off_down,
+                                          const uint16_t* hid, int C, int F, float* y) {
+    const int g = blockIdx.y, ng = n[g];
+    if (ng <= 0) return;
+    const uint8_t* w = blob[g] + off_down;
+    const int* orow_g = orow + g * kGroupMax;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nsub = F / 16, rb = F / 64 * 36;
+    for (int c0 = 0; c0 < ng; c0 += NC) {
+        const int nc = min(NC, ng - c0);
+        const uint4* xr[NC];
+#pragma unroll
+        for (int t = 0; t < NC; ++t) xr[t] = (const uint4*) (hid + (size_t) orow_g[c0 + (t < nc ? t : 0)] * F);
+        for (int u = 0; u < 4; ++u) {
+            const int row = (blockIdx.x * kGroupWarps + warp) * 4 + u;
+            if (row >= C) break;
+            const uint8_t* w0 = w + (size_t) row * rb;
+            float a[NC];
+#pragma unroll
+            for (int t = 0; t < NC; ++t) a[t] = 0.0f;
+            for (int sb = lane; sb < nsub; sb += 32) {
+                const size_t bo = (size_t) (sb >> 2) * 36;
+                const int sub = sb & 3;
+                const float d0 = ue4m3((uint8_t) (__ldg((const uint32_t*) (w0 + bo)) >> (8 * sub)));
+                const uint2 c = __ldg((const uint2*) (w0 + bo + 4 + sub * 8));
+#pragma unroll
+                for (int t = 0; t < NC; ++t) {
+                    if (t >= nc) break;
+                    a[t] = fmaf(d0, nv_sub_dot2(c.x, c.y, __ldg(xr[t] + 2 * sb), __ldg(xr[t] + 2 * sb + 1)), a[t]);
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < NC; ++t) {
+                if (t >= nc) break;
+                const float v = wsum(a[t]);
+                if (lane == 0) y[(size_t) orow_g[c0 + t] * C + row] = v;
+            }
+        }
+    }
+}
+#endif
 // group g: blob[g], n[g] tokens, their rows of x tok[g][j] and their output rows row[g][j]
 __global__ void experts_gate_up_g_kernel(const uint8_t* const* blob, const int* n, const int* tok, const int* orow,
                                          int ty_gate, int ty_up, size_t eb0, const float* x, int C, int F,
@@ -4737,6 +5894,49 @@ __global__ void mv_q8p_kernel(const int8_t* __restrict__ q, const uint16_t* __re
     }
     acc = wsum(acc);
     if (lane == 0 && !mv_conv_row(c0, row, acc) && !mv_conv_row(c1, row, acc)) y[row] = acc;
+}
+
+// (AMD port) a verify window's rows through planar Q8_0: y[t][row] (rows ldy apart) = W[row] . x[t] (rows ldx apart),
+// t < T <= 8.  A warp a weight row, each lane the token kernel's (mv_q8p_kernel's) columns in its order, one
+// accumulator a token: every row's sum is the token path's bit for bit, the weights read once for all T rows.
+template <int WARPS, int T, int RPW = 4>
+__global__ void mv_q8p_rows_kernel(const int8_t* __restrict__ q, const uint16_t* __restrict__ d, int N, int K,
+                                   const float* __restrict__ x, int ldx, float* __restrict__ y, int ldy) {
+    // (RPW weight rows a warp: each token's input value loaded once for all of them - every row's sum still in
+    //  mv_q8p_kernel's order)
+    const int row0 = (blockIdx.x * WARPS + (threadIdx.x >> 5)) * RPW, lane = threadIdx.x & 31;
+    if (row0 >= N) return;
+    const int nr = min(RPW, N - row0);
+    float acc[RPW][T];
+#pragma unroll
+    for (int r = 0; r < RPW; ++r)
+#pragma unroll
+        for (int t = 0; t < T; ++t) acc[r][t] = 0.0f;
+    for (int it = 0, n_it = K >> 7; it < n_it; ++it) {
+        float4 xv[T];
+#pragma unroll
+        for (int t = 0; t < T; ++t) xv[t] = __ldg((const float4*) (x + (size_t) t * ldx) + it * 32 + lane);
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            if (r >= nr) break;
+            const int row = row0 + r;
+            const uint32_t w = __ldg((const uint32_t*) (q + (size_t) row * K) + it * 32 + lane);
+            const float dv = h2f(__ldg(d + (size_t) row * (K >> 5) + it * 4 + (lane >> 3)));
+            const float w0 = (float) (int8_t) (w & 0xFFu), w1 = (float) (int8_t) ((w >> 8) & 0xFFu);
+            const float w2 = (float) (int8_t) ((w >> 16) & 0xFFu), w3 = (float) (int8_t) (w >> 24);
+#pragma unroll
+            for (int t = 0; t < T; ++t) acc[r][t] += dv * (w0 * xv[t].x + w1 * xv[t].y + w2 * xv[t].z + w3 * xv[t].w);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        if (r >= nr) break;
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float v = wsum(acc[r][t]);
+            if (lane == 0) y[(size_t) t * ldy + row0 + r] = v;
+        }
+    }
 }
 #ifdef IK2_HIP
 // (AMD port) mv_q8p_kernel with the block's input in LDS: WARPS x RPW rows a block (one input for them all), each lane
@@ -6634,14 +7834,39 @@ size_t block_bytes(int type) {
          : type == kIQ3_S ? 110 : type == kIQ1_S ? 50 : type == kQ2_0 ? 18 : type == kBF16 ? 2 : 0;
 }
 
+// (AMD port) IK2_GRID_LDS=0: the grid types' tables read with __ldg in the token kernels (default: copied to LDS)
+static bool grid_lds_on() {
+    static const bool on = getenv("IK2_GRID_LDS") && atoi(getenv("IK2_GRID_LDS"));   // (opt-in: no measured gain)
+    return on;
+}
+// the token kernels' shared memory: x (padded), then the type's grid table (8-aligned)
+template <int TY>
+static size_t grid_smem(int K) {
+    const size_t a = ((xp_floats(K) + 1) & ~(size_t) 1) * 4 + (grid_lds_on() ? (size_t) gsq_grid_bytes<TY>() : 0);
+    const size_t b = i8_off_floats(K) * 4 + i8_bytes(K);
+    return a > b ? a : b;
+}
+// (AMD port) the token kernels' compile-time types on int8 dots: by default the GSQ-RCO files' types (the grid types,
+// IQ3_XXS, IQ4_NL, Q2_0: +5% decode on the RX 7900 XT, gated); IQ4_XS (unsloth's UD) stays F32 - no gain there.
+// IK2_TOK_I8=0: none, =1: every compile-time type; unset: on for a file whose experts include a grid type (GSQ-RCO),
+// off otherwise (unsloth's UD: the same bits as before)
+static bool g_tok_i8_auto = false;   // (set_tok_i8_auto: the model's experts include the GSQ grid types)
+static bool tok_i8_on(int ty) {
+    static const int v = getenv("IK2_TOK_I8") ? atoi(getenv("IK2_TOK_I8")) : -1;
+    return v < 0 ? g_tok_i8_auto && ty != kIQ4_XS : v != 0;   // (GSQ-RCO: 99.8 vs 100.4 tok/s plain, gated; its window
+                                                              //  on the same int8 sums - gi8q - is 21 vs 31 ms)
+}
+void set_tok_i8_auto(bool on) { g_tok_i8_auto = on; }
 static bool tok_ty_ok(int t) {   // (AMD port) a type the token kernels take at compile time
     static const bool on = !(getenv("IK2_TOKTY") && !atoi(getenv("IK2_TOKTY")));
-    return gsq_type(t) || (on && (t == kIQ3_XXS || t == kIQ4_NL));
+    static const bool xs = !(getenv("IK2_TOK_IQ4XS") && !atoi(getenv("IK2_TOK_IQ4XS")));   // (IQ4_XS experts; =0 off)
+    return gsq_type(t) || (on && (t == kIQ3_XXS || t == kIQ4_NL || (xs && t == kIQ4_XS)));
 }
 #define IK2_GSQ_SWITCH(ty, X) \
     switch (ty) { \
     case kIQ3_XXS: X(kIQ3_XXS); break; \
     case kIQ4_NL: X(kIQ4_NL); break; \
+    case kIQ4_XS: X(kIQ4_XS); break; \
     case kIQ2_XXS: X(kIQ2_XXS); break; \
     case kIQ2_XS: X(kIQ2_XS); break; \
     case kIQ2_S: X(kIQ2_S); break; \
@@ -6673,8 +7898,10 @@ void launch_experts_down(const uint8_t* const* blob, int S, int ty_down, size_t 
         experts_down_kernel<WARPS, ROWS, kNVFP4><<<g, WARPS * 32, xp_floats(F) * 4, s>>>(
             blob, ty_down, off_down, h, C, F, mv_row_bytes(ty_down, F), y);
     else if (tok_ty_ok(ty_down) && F % 32 == 0) {
-#define IK2_DOWN(T) experts_down_kernel<WARPS, ROWS, T><<<g, WARPS * 32, xp_floats(F) * 4, s>>>( \
-            blob, ty_down, off_down, h, C, F, mv_row_bytes(ty_down, F), y)
+#define IK2_DOWN(T) do { const int md = tok_i8_on(ty_down) ? 2 : grid_lds_on() ? 1 : 0; \
+            if (md == 2) experts_down_kernel<WARPS, ROWS, T, 2><<<g, WARPS * 32, grid_smem<T>(F), s>>>(blob, ty_down, off_down, h, C, F, mv_row_bytes(ty_down, F), y); \
+            else if (md == 1) experts_down_kernel<WARPS, ROWS, T, 1><<<g, WARPS * 32, grid_smem<T>(F), s>>>(blob, ty_down, off_down, h, C, F, mv_row_bytes(ty_down, F), y); \
+            else experts_down_kernel<WARPS, ROWS, T, 0><<<g, WARPS * 32, xp_floats(F) * 4, s>>>(blob, ty_down, off_down, h, C, F, mv_row_bytes(ty_down, F), y); } while (0)
         IK2_GSQ_SWITCH(ty_down, IK2_DOWN)
 #undef IK2_DOWN
     } else
@@ -6802,6 +8029,55 @@ void experts_gate_up_g(const uint8_t* const* blob, const int* n, const int* tok,
 // the grouped tensor-core path only in a window whose tokens are being verified.
 thread_local bool grouped_tensor_products = true;
 void enable_grouped_tensor_products(bool enabled) { grouped_tensor_products = enabled; }
+// (AMD port) the verify window's grouped experts on the token kernels' compile-time types and sums (each token's
+// result the token path's, an expert's rows read once a chunk of its tokens): GSQ-RCO's window 105 -> 36 ms, UD's
+// -5% (RX 7900 XT).  IK2_GFAST=0: the run-time type kernels, as before
+static bool gfast_on() {
+    static const bool on = !(getenv("IK2_GFAST") && !atoi(getenv("IK2_GFAST")));
+    return on;
+}
+static int gfast_nc(int K) {   // rows of x a block keeps in shared memory: 4, 2 or 1 (at most 48 KiB)
+    const size_t b = xp_floats(K) * 4;
+    return 4 * b <= 49152 ? 4 : 2 * b <= 49152 ? 2 : 1;
+}
+// (AMD port) IK2_GNVL=0: off; default on - the window's NVFP4 experts on the token path's arithmetic (exact), for a
+// verify window (G <= 64 slots)
+static bool gnvl_on() {
+    static const bool on = !(getenv("IK2_GNVL") && !atoi(getenv("IK2_GNVL")));
+    return on;
+}
+// (AMD port) IK2_GF8=0: off; default on - the window's grouped experts on gsq_f8 where the token path is F32
+static bool gf8_on() {
+    static const bool on = !(getenv("IK2_GF8") && !atoi(getenv("IK2_GF8")));
+    return on;
+}
+// (AMD port) IK2_GI8M=1: the window's grouped experts on gsq_w8 (each sub-block decoded once for its tokens), where the
+// token path is int8 (tok_i8_on); bit-identical to the int8 token path
+static bool gi8m_on() {
+    static const bool on = !(getenv("IK2_GI8M") && !atoi(getenv("IK2_GI8M")));
+    return on;
+}
+static int gi8m_mode() {   // 1: the rows quantized once a launch (gi8q), 2: in each block's LDS (gi8m)
+    static const int v = getenv("IK2_GI8M") ? atoi(getenv("IK2_GI8M")) : 1;   // (default 1: gi8q)
+    return v;
+}
+// the pre-pass's buffer: a fixed device array (no allocation inside a captured graph), 1 MiB
+__device__ int8_t g_gi8q_dev[1 << 20];
+static int8_t* gi8q_buf(size_t bytes) {
+    static int8_t* p = nullptr;
+    if (!p) {
+        void* a = nullptr;
+        if (hipGetSymbolAddress(&a, HIP_SYMBOL(g_gi8q_dev)) != hipSuccess) { std::fprintf(stderr, "gi8q_buf\n"); std::abort(); }
+        p = (int8_t*) a;
+    }
+    if (bytes > ((size_t) 1 << 20)) { std::fprintf(stderr, "gi8q_buf: %zu bytes\n", bytes); std::abort(); }
+    return p;
+}
+// (AMD port) IK2_GNV=1: the window's grouped NVFP4 experts on packed dots (opt-in: 33.6 vs 30.0 ms a window on a 7900 XT)
+static bool gnv_on() {
+    static const bool on = getenv("IK2_GNV") && atoi(getenv("IK2_GNV"));
+    return on;
+}
 void experts_down_g(const uint8_t* const* blob, const int* n, const int* row, int G, int ty_down, size_t off_down,
                     const uint16_t* h, int C, int F, float* y, cudaStream_t s) {
     if (G <= 0) return;
@@ -6820,6 +8096,58 @@ void experts_down_g(const uint8_t* const* blob, const int* n, const int* row, in
         return;
     }
     const dim3 g((unsigned) ((C + kGroupWarps * kGroupRows - 1) / (kGroupWarps * kGroupRows)), (unsigned) G);
+#ifdef IK2_HIP
+    if (gnvl_on() && G <= 64 && ty_down == kNVFP4 && F % 64 == 0) {
+        const dim3 g4((unsigned) ((C + kGroupWarps * 4 - 1) / (kGroupWarps * 4)), (unsigned) G);
+        experts_down_nvl_g_kernel<8><<<g4, kGroupWarps * 32, 0, s>>>(blob, n, row, off_down, h, C, F, y);
+        check("experts_down_nvl_g");
+        return;
+    }
+#endif
+    if (gf8_on() && !tok_i8_on(ty_down) && tok_ty_ok(ty_down) && F % 32 == 0) {
+#define IK2_DNF(T) experts_down_gf8_kernel<T, 8><<<g, kGroupWarps * 32, 0, s>>>(blob, n, row, off_down, h, C, F, mv_row_bytes(ty_down, F), y)
+        IK2_GSQ_SWITCH(ty_down, IK2_DNF)
+#undef IK2_DNF
+        check("experts_down_gf8");
+        return;
+    }
+    if (gi8m_mode() == 1 && G <= 64 && tok_i8_on(ty_down) && tok_ty_ok(ty_down) && F % 128 == 0) {   // (a verify window's slots only)
+        // (the hidden rows: one a routed slot; their count is the routed slots G <= kBlockMax x K - the launch covers
+        //  the rows the groups name: S slots of the window, here bounded by G x kGroupMax)
+        const size_t qs = (i8_bytes(F) + 15) & ~(size_t) 15;
+        const int rows = G < 64 ? G : 64;   // (G: the routed slots, one hidden row each)
+        int8_t* q = gi8q_buf((size_t) rows * qs);
+        i8_quant_rows_kernel<<<rows, 64, 0, s>>>(h, true, F, q, qs);
+#define IK2_DNQ(T) experts_down_gi8q_kernel<T, 8><<<g, kGroupWarps * 32, 0, s>>>(blob, n, row, off_down, q, qs, C, F, mv_row_bytes(ty_down, F), y)
+        IK2_GSQ_SWITCH(ty_down, IK2_DNQ)
+#undef IK2_DNQ
+        check("experts_down_gi8q");
+        return;
+    }
+    if (gi8m_mode() == 2 && tok_i8_on(ty_down) && tok_ty_ok(ty_down) && F % 128 == 0) {
+        const size_t sm = i8_off_floats(F) * 4 + 4 * ((i8_bytes(F) + 15) & ~(size_t) 15);
+#define IK2_DNM(T) experts_down_gi8m_kernel<T, 4><<<g, kGroupWarps * 32, sm, s>>>(blob, n, row, off_down, h, C, F, mv_row_bytes(ty_down, F), y)
+        IK2_GSQ_SWITCH(ty_down, IK2_DNM)
+#undef IK2_DNM
+        check("experts_down_gi8m");
+        return;
+    }
+#ifdef IK2_HIP
+    if (gnv_on() && ty_down == kNVFP4 && F % 64 == 0) {
+        experts_down_nv_g_kernel<4><<<g, kGroupWarps * 32, (size_t) 4 * F * 2, s>>>(blob, n, row, off_down, h, C, F,
+                                                                                    mv_row_bytes(ty_down, F), y);
+        check("experts_down_nv_g");
+        return;
+    }
+#endif
+    if (gfast_on() && tok_ty_ok(ty_down) && F % 32 == 0) {
+        const int nc = gfast_nc(F);
+#define IK2_DNG(T) do { const size_t sm = (size_t) nc * xp_floats(F) * 4;             if (nc >= 4) experts_down_gfast_kernel<T, 4><<<g, kGroupWarps * 32, sm, s>>>(blob, n, row, off_down, h, C, F, mv_row_bytes(ty_down, F), y);             else if (nc == 2) experts_down_gfast_kernel<T, 2><<<g, kGroupWarps * 32, sm, s>>>(blob, n, row, off_down, h, C, F, mv_row_bytes(ty_down, F), y);             else experts_down_gfast_kernel<T, 1><<<g, kGroupWarps * 32, sm, s>>>(blob, n, row, off_down, h, C, F, mv_row_bytes(ty_down, F), y); } while (0)
+        IK2_GSQ_SWITCH(ty_down, IK2_DNG)
+#undef IK2_DNG
+        check("experts_down_gfast");
+        return;
+    }
     experts_down_g_kernel<<<g, kGroupWarps * 32, 0, s>>>(blob, n, row, ty_down, off_down, h, C, F,
                                                          mv_row_bytes(ty_down, F), y);
     check("experts_down_g");
@@ -6844,9 +8172,10 @@ void launch_experts_gate_up_swiglu(const uint8_t* const* blob, const int* tok, i
             blob, tok, ty_gate, ty_up, eb0, x, C, F, mv_row_bytes(ty_gate, C), mv_row_bytes(ty_up, C), sg, su, gcap,
             ucap, h, orow, h_ld > 0 ? h_ld : F);
     else if (tok_ty_ok(ty_gate) && ty_gate == ty_up && C % 32 == 0) {
-#define IK2_GU(T) experts_gate_up_swiglu_kernel<WARPS, ROWS, T><<<g, WARPS * 32, xp_floats(C) * 4, s>>>( \
-            blob, tok, ty_gate, ty_up, eb0, x, C, F, mv_row_bytes(ty_gate, C), mv_row_bytes(ty_up, C), sg, su, gcap, \
-            ucap, h, orow, h_ld > 0 ? h_ld : F)
+#define IK2_GU(T) do { const int md = tok_i8_on(ty_gate) ? 2 : grid_lds_on() ? 1 : 0; \
+            if (md == 2) experts_gate_up_swiglu_kernel<WARPS, ROWS, T, 2><<<g, WARPS * 32, grid_smem<T>(C), s>>>(blob, tok, ty_gate, ty_up, eb0, x, C, F, mv_row_bytes(ty_gate, C), mv_row_bytes(ty_up, C), sg, su, gcap, ucap, h, orow, h_ld > 0 ? h_ld : F); \
+            else if (md == 1) experts_gate_up_swiglu_kernel<WARPS, ROWS, T, 1><<<g, WARPS * 32, grid_smem<T>(C), s>>>(blob, tok, ty_gate, ty_up, eb0, x, C, F, mv_row_bytes(ty_gate, C), mv_row_bytes(ty_up, C), sg, su, gcap, ucap, h, orow, h_ld > 0 ? h_ld : F); \
+            else experts_gate_up_swiglu_kernel<WARPS, ROWS, T, 0><<<g, WARPS * 32, xp_floats(C) * 4, s>>>(blob, tok, ty_gate, ty_up, eb0, x, C, F, mv_row_bytes(ty_gate, C), mv_row_bytes(ty_up, C), sg, su, gcap, ucap, h, orow, h_ld > 0 ? h_ld : F); } while (0)
         IK2_GSQ_SWITCH(ty_gate, IK2_GU)
 #undef IK2_GU
     } else
@@ -6899,6 +8228,61 @@ void experts_gate_up_swiglu_g(const uint8_t* const* blob, const int* n, const in
         return;
     }
     const dim3 g((unsigned) ((F + kGroupWarps * kGroupSwigluRows - 1) / (kGroupWarps * kGroupSwigluRows)), (unsigned) G);
+#ifdef IK2_HIP
+    if (gnvl_on() && G <= 64 && ty_gate == kNVFP4 && ty_up == kNVFP4 && C % 64 == 0 && mv_row_bytes(ty_gate, C) == mv_row_bytes(ty_up, C)) {
+        // (the window's rows packed once - pack_limbs, as route_token does for a token; T <= 8 <= G rows)
+        const int T = G < 8 ? G : 8, nsub = C / 16;
+        NvInput* packed = (NvInput*) (gi8q_buf((size_t) 1 << 20) + ((size_t) 1 << 19));
+        nv_input<true><<<dim3((unsigned) ((nsub + 127) / 128), (unsigned) T), 128, 0, s>>>(x, nullptr, C, packed, false);
+        const dim3 g2r((unsigned) ((F + kGroupWarps * 2 - 1) / (kGroupWarps * 2)), (unsigned) G);
+        experts_gate_up_nvl_g_kernel<8><<<g2r, kGroupWarps * 32, 0, s>>>(blob, n, tok, row, eb0, packed, C, F, sg, su,
+                                                                       gcap, ucap, h);
+        check("experts_gate_up_nvl_g");
+        return;
+    }
+#endif
+    if (gf8_on() && !tok_i8_on(ty_gate) && tok_ty_ok(ty_gate) && ty_gate == ty_up && C % 32 == 0) {
+#define IK2_GUF(T) experts_gate_up_swiglu_gf8_kernel<T, 8><<<g, kGroupWarps * 32, 0, s>>>(blob, n, tok, row, eb0, x, C, F, mv_row_bytes(ty_gate, C), mv_row_bytes(ty_up, C), sg, su, gcap, ucap, h)
+        IK2_GSQ_SWITCH(ty_gate, IK2_GUF)
+#undef IK2_GUF
+        check("experts_gate_up_swiglu_gf8");
+        return;
+    }
+    if (gi8m_mode() == 1 && G <= 64 && tok_i8_on(ty_gate) && tok_ty_ok(ty_gate) && ty_gate == ty_up && C % 128 == 0) {   // (a window's)
+        // (the window's token rows: at most kBlockMax = 8 - quantized once for every group)
+        const size_t qs = (i8_bytes(C) + 15) & ~(size_t) 15;
+        int8_t* q = gi8q_buf((size_t) 8 * qs + 65536);
+        i8_quant_rows_kernel<<<G < 8 ? G : 8, 64, 0, s>>>(x, false, C, q, qs);   // (the window's tokens: T <= 8, T <= G)
+#define IK2_GUQ(T) experts_gate_up_swiglu_gi8q_kernel<T, 8><<<g, kGroupWarps * 32, 0, s>>>(blob, n, tok, row, eb0, q, qs, C, F, mv_row_bytes(ty_gate, C), mv_row_bytes(ty_up, C), sg, su, gcap, ucap, h)
+        IK2_GSQ_SWITCH(ty_gate, IK2_GUQ)
+#undef IK2_GUQ
+        check("experts_gate_up_swiglu_gi8q");
+        return;
+    }
+    if (gi8m_mode() == 2 && tok_i8_on(ty_gate) && tok_ty_ok(ty_gate) && ty_gate == ty_up && C % 128 == 0) {
+        const size_t sm = i8_off_floats(C) * 4 + 4 * ((i8_bytes(C) + 15) & ~(size_t) 15);
+#define IK2_GUM(T) experts_gate_up_swiglu_gi8m_kernel<T, 4><<<g, kGroupWarps * 32, sm, s>>>(blob, n, tok, row, eb0, x, C, F, mv_row_bytes(ty_gate, C), mv_row_bytes(ty_up, C), sg, su, gcap, ucap, h)
+        IK2_GSQ_SWITCH(ty_gate, IK2_GUM)
+#undef IK2_GUM
+        check("experts_gate_up_swiglu_gi8m");
+        return;
+    }
+#ifdef IK2_HIP
+    if (gnv_on() && ty_gate == kNVFP4 && ty_up == kNVFP4 && C % 64 == 0 && mv_row_bytes(ty_gate, C) == mv_row_bytes(ty_up, C)) {
+        experts_gate_up_nv_g_kernel<4><<<g, kGroupWarps * 32, (size_t) 4 * C * 4, s>>>(
+            blob, n, tok, row, eb0, x, C, F, mv_row_bytes(ty_gate, C), sg, su, gcap, ucap, h);
+        check("experts_gate_up_nv_g");
+        return;
+    }
+#endif
+    if (gfast_on() && tok_ty_ok(ty_gate) && ty_gate == ty_up && C % 32 == 0) {
+        const int nc = gfast_nc(C);
+#define IK2_GUG(T) do { const size_t sm = (size_t) nc * xp_floats(C) * 4;             if (nc >= 4) experts_gate_up_swiglu_gfast_kernel<T, 4><<<g, kGroupWarps * 32, sm, s>>>(blob, n, tok, row, eb0, x, C, F,                 mv_row_bytes(ty_gate, C), mv_row_bytes(ty_up, C), sg, su, gcap, ucap, h);             else if (nc == 2) experts_gate_up_swiglu_gfast_kernel<T, 2><<<g, kGroupWarps * 32, sm, s>>>(blob, n, tok, row, eb0, x, C, F,                 mv_row_bytes(ty_gate, C), mv_row_bytes(ty_up, C), sg, su, gcap, ucap, h);             else experts_gate_up_swiglu_gfast_kernel<T, 1><<<g, kGroupWarps * 32, sm, s>>>(blob, n, tok, row, eb0, x, C, F,                 mv_row_bytes(ty_gate, C), mv_row_bytes(ty_up, C), sg, su, gcap, ucap, h); } while (0)
+        IK2_GSQ_SWITCH(ty_gate, IK2_GUG)
+#undef IK2_GUG
+        check("experts_gate_up_swiglu_gfast");
+        return;
+    }
     experts_gate_up_swiglu_g_kernel<<<g, kGroupWarps * 32, 0, s>>>(blob, n, tok, row, ty_gate, ty_up, eb0, x, C, F,
                                                                    mv_row_bytes(ty_gate, C), mv_row_bytes(ty_up, C),
                                                                    sg, su, gcap, ucap, h);
@@ -7151,6 +8535,26 @@ void mv_q8p_conv(const int8_t* q, const uint16_t* d, int N, int K, const float* 
     else
         mv_q8p_kernel<4><<<(unsigned)((N + 3) / 4), 128, 0, s>>>(q, d, N, K, x, y, c0, c1, a0, a1);
     check("mv_q8p");
+}
+void mv_q8p_rows(const int8_t* q, const uint16_t* d, int N, int K, const float* x, int ldx, int T, float* y, int ldy,
+                 cudaStream_t s) {
+    if (N <= 0 || T <= 0) return;
+    if (K % 128 || T > 8) {
+        std::fprintf(stderr, "ik2::k::mv_q8p_rows: K %d, T %d\n", K, T);
+        std::abort();
+    }
+    const unsigned g = (unsigned) ((N + 15) / 16);   // (4 warps x 4 rows a block)
+    switch (T) {
+        case 1: mv_q8p_rows_kernel<4, 1><<<g, 128, 0, s>>>(q, d, N, K, x, ldx, y, ldy); break;
+        case 2: mv_q8p_rows_kernel<4, 2><<<g, 128, 0, s>>>(q, d, N, K, x, ldx, y, ldy); break;
+        case 3: mv_q8p_rows_kernel<4, 3><<<g, 128, 0, s>>>(q, d, N, K, x, ldx, y, ldy); break;
+        case 4: mv_q8p_rows_kernel<4, 4><<<g, 128, 0, s>>>(q, d, N, K, x, ldx, y, ldy); break;
+        case 5: mv_q8p_rows_kernel<4, 5><<<g, 128, 0, s>>>(q, d, N, K, x, ldx, y, ldy); break;
+        case 6: mv_q8p_rows_kernel<4, 6><<<g, 128, 0, s>>>(q, d, N, K, x, ldx, y, ldy); break;
+        case 7: mv_q8p_rows_kernel<4, 7><<<g, 128, 0, s>>>(q, d, N, K, x, ldx, y, ldy); break;
+        default: mv_q8p_rows_kernel<4, 8><<<g, 128, 0, s>>>(q, d, N, K, x, ldx, y, ldy); break;
+    }
+    check("mv_q8p_rows");
 }
 void mv_q8p(const int8_t* q, const uint16_t* d, int N, int K, const float* x, float* y, cudaStream_t s) {
     mv_q8p_conv(q, d, N, K, x, y, MvConv{}, MvConv{}, s);

@@ -5,7 +5,7 @@
 # -NoGateFuse: the loop gates in two passes, as in version 1.2.0 (its exact output; prompts ~5% slower).
 # -Chunk: prompt tokens read at once; 0 picks 4096 up to a 48K context, 3072 up to 64K, 2048 above (a full card gets slow).
 param([Parameter(Mandatory)][string]$Upstream, [Parameter(Mandatory)][string]$Model, [string]$Gpu = "7900",
-      [int]$Context = 49152, [int]$Chunk = 0, [switch]$Fp8Kv, [int]$Port = 18000, [string]$Venv, [string]$Exe, [switch]$NoGateFuse)
+      [int]$Context = 49152, [int]$Chunk = 0, [switch]$Fp8Kv, [int]$Port = 18000, [string]$Venv, [string]$Exe, [switch]$NoGateFuse, [string]$Draft)
 $ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 if (-not $Venv) { $Venv = Join-Path $here ".venv" }
@@ -32,6 +32,7 @@ $cfg = @{
     env = @{ IK2_GATE_BF16 = "1"; IK2_GATE_TILE = "64"; HIP_VISIBLE_DEVICES = "$idx" }
 }
 if ($Fp8Kv) { $cfg.env.IK2_KV = "fp8" }
+if ($Draft) { $cfg.args += @("--draft", $Draft) }   # (a DFlash2 or DSpark drafter: the same output, faster)
 if (-not $NoGateFuse) { $cfg.env.IK2_GATE_FUSE = "16" }   # (-NoGateFuse: version 1.2.0's exact output)
 $cfgPath = Join-Path $here "build\serve-config.json"
 $cfg | ConvertTo-Json -Depth 5 | Set-Content -Path $cfgPath -Encoding utf8

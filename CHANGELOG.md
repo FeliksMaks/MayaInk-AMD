@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.5.0 - 2026-11-30
+
+- Speculative decoding with the DFlash2 drafter (`--draft <folder>`, `-Draft` in `run.ps1` / `serve.ps1`): the drafter's
+  block of up to 7 tokens is checked by the model in one pass and only the model's own greedy tokens are kept. On the
+  GSQ-RCO file: RX 7900 XT code ~100 -> 114-127 tok/s, prose ~102 -> 123-127; Radeon 8060S code ~43 -> 60-62, prose
+  ~44 -> 56-57; edits about even (7900 XT) to +8-14% (8060S). The drafted output equals plain greedy decoding in every
+  measured run. With the UD file drafting is about break-even.
+- The check of a drafted window is exact and cheaper: each expert's weights are decoded once for all the window's
+  tokens (int8 dots), its inputs quantized once a layer, the dense projections read once for all rows, attention a row
+  at a time through the single-token kernels; ~36 -> ~20 ms a window on the RX 7900 XT.
+- Drafting adapts: the window is cut at the first draft the drafter is less than 80% sure of (`IK2_DRAFT_CONF`), and the
+  drafter's attention over its context is split over the keys.
+- GSQ-RCO: the expert kernels use int8 dots by default (the window's checks use the same sums); plain decode within
+  0.6% of 1.4.0, agreement with the llama.cpp reference unchanged within near ties. `IK2_TOK_I8=0` restores 1.4.0's
+  float path. The UD file gives the same tokens and speed as 1.4.0.
+- Licence: Apache 2.0 for this repository's code; the upstream engine's code keeps its MIT licence (`LICENSES/`).
+
 ## 1.4.0 - 2026-11-27
 
 - ISTA-DASLab's `Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf` runs as well as Unsloth's UD-IQ4_XS file: its `inkling2_loop`

@@ -8,7 +8,12 @@ $rocm = "$Venv\Lib\site-packages\_rocm_sdk_devel"
 if (-not (Test-Path "$rocm\lib\llvm\bin\clang++.exe")) { throw "no ROCm SDK in $rocm (README.md, Build)" }
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 # (Visual Studio 2022 only: ROCm 7.14.1's compiler does not accept the headers of Visual Studio 18)
-$vs = & $vswhere -products * -version "[17.0,18.0)" -latest -property installationPath
+$vs = $null
+if (Test-Path $vswhere) { $vs = & $vswhere -products * -version "[17.0,18.0)" -latest -property installationPath }
+if (-not $vs) {   # (no vswhere: the standard Visual Studio 2022 folders)
+    $vs = Get-ChildItem "${env:ProgramFiles(x86)}\Microsoft Visual Studio2", "$env:ProgramFiles\Microsoft Visual Studio2" -Directory -ErrorAction SilentlyContinue |
+        Where-Object { Test-Path "$($_.FullName)\VC\Auxiliary\Buildcvars64.bat" } | Select-Object -First 1 -ExpandProperty FullName
+}
 if (-not $vs -or -not (Test-Path "$vs\VC\Auxiliary\Build\vcvars64.bat")) { throw "Visual Studio 2022 C++ build tools not found" }
 $bat = "$vs\VC\Auxiliary\Build\vcvars64.bat"
 $r = $rocm.Replace('\', '/'); $v = $Venv.Replace('\', '/')

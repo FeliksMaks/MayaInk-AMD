@@ -50,4 +50,15 @@ void set_head_raw(Drafter* d, int type, const uint8_t* raw);
 /// VRAM it holds, bytes.
 size_t bytes(const Drafter* d);
 
+/// (DFlash2) load() takes a DFlash2 block drafter too (its model.safetensors beside a config.json whose architecture is
+/// DFlash2DraftModel, e.g. incoai/Inkling-2-Mini-DFlash2): the target's taps 0 .. 3 (visits 5, 23, 41 and the final
+/// normed hidden) through fc into a sliding-window context, a block of the anchor and mask rows through its layers,
+/// the target's head's top k a mask row and the candidate selector's greedy walk.  fold() / set_f_rnn() do nothing
+/// for it.  The mask token it needs embedded as the target embeds the anchor: mask_token() (-1: not a DFlash2 draft),
+/// then set_mask_row() with that row (device [C] F32).
+int mask_token(const Drafter* d);
+void set_mask_row(Drafter* d, const float* mask_h);
+/// (DFlash2) the selector's confidence of each of the last propose()'s drafts (host, proposals floats; nullptr: none).
+const float* last_conf(const Drafter* d);
+
 }  // namespace ik2::draft

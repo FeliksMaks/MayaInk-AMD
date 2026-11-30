@@ -141,7 +141,9 @@ struct DLayer {
     int cap = 0;                                           // their rows: a ring of the last cap positions
 };
 
+struct Df;   // (DFlash2: the block drafter, ik2_dflash.inc)
 struct Drafter {
+    Df* df = nullptr;
     int taps = 8, C = 4608, H = 48, KV = 8, F = 18432, R = 256, V = 0, ctx = 0;
     int cap = 0;   // the rows of the layer without a window's context cache (IK2_DRAFT_CTX, default the context)
     float* ctx_tmp = nullptr;   // write_context's K and V rows before an FP16 cache, [2][kMixRows][KV * 128]
@@ -298,12 +300,18 @@ void layer_mlp(Drafter* d, DLayer& l, float* out) {
 
 }  // namespace
 
+#include "ik2_dflash.inc"
+
 const std::vector<int>& tap_layers() {
     static const std::vector<int> v = {5, 11, 17, 23, 29, 35, 41};
     return v;
 }
 
 Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cudaStream_t s) {
+    {
+        std::string st_path, cfg;
+        if (is_dflash2(path, st_path, cfg)) return df_load(st_path, cfg, C, ctx, blas, s);
+    }
     const StFile f = st_open(path);
     auto* d = new Drafter;
     d->C = C, d->ctx = ctx, d->blas = blas, d->s = s;
@@ -407,6 +415,13 @@ Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cuda
 }
 
 void fold(Drafter* d, const uint16_t* lm_f16, int n_rows) {
+    if (d->df) {   // (DFlash2: no Markov head to fold - the head's logits buffer alone)
+        (void) lm_f16;
+        d->n_rows = n_rows;
+        d->base = dalloc<float>((size_t) (kBlock - 1) * n_rows);
+        d->vram += (size_t) (kBlock - 1) * n_rows * 4;
+        return;
+    }
     const int C = d->C, R = d->R;
     d->n_rows = n_rows;
     if (getenv("IK2_DRAFT_SHORTLIST") && atoi(getenv("IK2_DRAFT_SHORTLIST"))) {
@@ -451,6 +466,7 @@ void fold(Drafter* d, const uint16_t* lm_f16, int n_rows) {
 }
 
 void write_context(Drafter* d, const float* taps, int ld, int r0, int m, int pos0) {
+    if (d->df) return df_write_context(d, taps, ld, r0, m, pos0);
     const int C = d->C, KD = d->KV * 128;
     for (auto& l : d->L) {
         const int li = (int) (&l - d->L.data());
@@ -477,12 +493,14 @@ void write_context(Drafter* d, const float* taps, int ld, int r0, int m, int pos
 }
 
 void set_f_rnn(Drafter* d, const float* taps, int ld, int row) {
+    if (d->df) return;
     k::mix_rms(taps + (size_t) row * d->C, d->taps, (size_t) ld * d->C, 1, d->C, d->alpha + d->L.size() * d->taps, d->mk_dflare,
                d->eps, d->f_rnn, d->s);
 }
 
 void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_t* lm_f16, int n_rows, int n_vocab,
              int* out, int proposals) {
+    if (d->df) return df_propose(d, anchor, anchor_h, P, n_rows, n_vocab, out, proposals);
     const int C = d->C, T = kBlock;
     // Initialize the residual stream [anchor_h; mask x 7], block positions, and anchor token in one kernel.
     // Layer 0 reads d->res and overwrites d->x, so d->x does not need pre-filling.

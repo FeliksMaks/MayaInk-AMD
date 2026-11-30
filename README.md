@@ -128,6 +128,30 @@ builds one binary for both. The output is `build\maya-ik2.exe`.
 `-Gpu` is part of the GPU's name. HIP's device order can change between boots, so the scripts select a GPU by name.
 This form takes token ids and prints token ids and speeds.
 
+## Faster decoding with a drafter (GSQ-RCO file)
+
+Version 1.5 adds speculative decoding with the DFlash2 drafter
+([incoai/Inkling-2-Mini-DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2), Apache 2.0, ~1 GB): the drafter
+proposes up to 7 tokens, the model checks them in one pass, and only the tokens the model itself would have chosen are
+kept, so the output is the same as without the drafter (greedy). Download the drafter folder (`config.json` and
+`model.safetensors`) and pass it with `-Draft`:
+
+```powershell
+.\run.ps1 -Model C:\models\Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf -Gpu 7900 -Tokens 256 -Draft C:\models\Inkling-2-Mini-DFlash2
+.\serve.ps1 -Model C:\models\Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf -Gpu 8060S -Draft C:\models\Inkling-2-Mini-DFlash2
+```
+
+Measured with the GSQ-RCO IQ3_S file, greedy, 256 tokens, three rounds (output identical to plain decoding in every run):
+
+| Prompt | RX 7900 XT plain -> drafted | Radeon 8060S plain -> drafted |
+|---|---|---|
+| Code | ~100 -> 114-127 tok/s | ~43 -> 60-62 tok/s |
+| Prose | ~102 -> 123-127 tok/s | ~44 -> 56-57 tok/s |
+| Edits | ~96 -> 93-98 tok/s | ~42 -> 45-48 tok/s |
+
+With the UD-IQ4_XS file drafting is about break-even (its experts are larger, so checking drafts costs more); leave
+`-Draft` off for it.
+
 ## Run as a chat server
 
 The OpenAI and Anthropic compatible server is the Python server of the upstream repository. This repository does not
@@ -196,13 +220,13 @@ For the GSQ-RCO file use `--ref scripts\reference-gsq.json` (the same prompts, f
 
 ## How it was made
 
-The port, the kernels and the measurements were done with the help of AI coding assistants: in part with a Grok model,
-and in part with Claude Opus 5.5. Every change was built, benchmarked and checked against the llama.cpp reference on the
-two GPUs above before it was kept.
+The port, the kernels and the measurements were done with the help of AI coding assistants. Every change was built,
+benchmarked and checked against the llama.cpp reference on the two GPUs above before it was kept.
 
 ## Credits and licences
 
-Code: MIT (see [LICENSE](LICENSE)), as the upstream engine. Parts of `src/ik2/ik2_rdna.inc` follow designs from CIRU AI's
+Code: Apache 2.0 (see [LICENSE](LICENSE) and [NOTICE](NOTICE)); the upstream engine's code stays under its MIT
+license ([LICENSES/project-maya-MIT.txt](LICENSES/project-maya-MIT.txt)). Parts of `src/ik2/ik2_rdna.inc` follow designs from CIRU AI's
 Apache-2.0 project; those kernels are marked in the source. [NOTICE](NOTICE) lists every source with its version and the
 files involved. `third_party/ggml/ggml-common.h` (the i-quant grids) is ggml's, MIT. The model is by Thinking Machines
 Lab (Apache-2.0) and the GGUF files by Unsloth and ISTA-DASLab; none is included.

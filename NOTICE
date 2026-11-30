@@ -1,4 +1,8 @@
-inkling2-mini-rdna3
+MayaInk-AMD
+Copyright 2026 FeliksMaks and the MayaInk-AMD contributors
+
+Licensed under the Apache License, Version 2.0 (see LICENSE). The code from the projects below keeps its own
+license; their MIT copyright and permission notices are in LICENSES/.
 
 This repository contains code from the following projects.
 
@@ -7,7 +11,7 @@ This repository contains code from the following projects.
    (Project Maya v1.1.70 with the Inkling 2 Mini engine)
    Copyright (c) 2026 Peasant Smith and the Project Maya contributors
    Copyright (c) 2026 Niko1221 and the Strata contributors
-   MIT License, see LICENSE.
+   MIT License, see LICENSES/project-maya-MIT.txt.
    Used: src/ik2/* except ik2_rdna.inc and ik2_hip.cuh (the engine: model arithmetic, GGUF loading, resident token
    path, prompt path, drafter support, CPU helpers), include/strata/artifact/gguf_reader.hpp and
    include/strata/hip_compat/*. Modified here for HIP on Windows, the UD-IQ4_XS weight formats and AMD kernels;
