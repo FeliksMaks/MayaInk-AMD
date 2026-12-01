@@ -33,7 +33,22 @@ For comparison, the same file with strata-inkling 0.1.67 on the RX 7900 XT: 2,03
 The engine's top-1 tokens match llama.cpp's greedy reference on 188 of 188 single-token steps and 192 of 192 prompt
 positions (short prompts), and on 93 of 94 and 95 of 96 positions of two long prompts. Every miss is a near tie.
 
-## Progress, 1.0 to 1.4
+## Decode speed by version
+
+Greedy decoding, short prompt, every expert in VRAM; tokens per second. Each new version was measured against the one
+before it in the same alternating runs (the RX 7900 XT moves by a few percent from one session to the next).
+
+| Version | UD-IQ4_XS, RX 7900 XT | UD-IQ4_XS, Radeon 8060S | GSQ-RCO IQ3_S, RX 7900 XT | GSQ-RCO IQ3_S, Radeon 8060S |
+|---|---|---|---|---|
+| 1.0.0 | 109 | 47 | - | - |
+| 1.4.0 | unchanged | unchanged | 65 -> 103 | 34 -> 43 |
+| 1.5.0 | 110.1 | 48.0 | plain ~100; with the DFlash2 drafter: code 114-127, prose 123-127 | plain ~43; with the drafter: code 60-62, prose 56-57 |
+| 1.5.1 | 112.3 (+2.0%) | 49.0 (+2.1%) | unchanged | unchanged |
+
+GSQ-RCO IQ3_S is the smaller file (11.4 GB against 15.7 GB). With the drafter its output is the same as plain greedy
+decoding in every measured run; with the UD file the drafter is about break-even, so leave it off there.
+
+## Progress, 1.0 to 1.5
 
 Each release was measured against the one before it in the same alternating runs and checked against the llama.cpp
 reference before it was published.
