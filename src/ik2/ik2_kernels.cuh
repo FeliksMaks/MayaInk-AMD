@@ -59,6 +59,8 @@ bool dense_f16_rdna(const uint16_t* W, int N, int K, const uint16_t* x16, int T,
 /// (AMD port) y [T][ldy] = x16 [T][K] . W^T over a matrix as its GGUF blocks, T <= 8, the weights read once
 /// (AMD port) the token kernels' int8 dots by default (unset IK2_TOK_I8): on for a model with GSQ grid-type experts
 void set_tok_i8_auto(bool on);
+/// (AMD port) IK2_KPAIR=1: Q5_K / Q4_K token rows a lane a sub-block pair (16-byte loads)
+void set_kpair(bool on);
 void mv_blocks_multi(int type, const uint8_t* W, int N, int K, const uint16_t* x16, int T, float* y, int ldy,
                      cudaStream_t s);
 /// (AMD port) dst[0 .. n) = src[0 .. n), 4-byte words, on the device (either side may be pinned host memory)

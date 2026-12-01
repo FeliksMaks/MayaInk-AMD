@@ -2440,6 +2440,101 @@ __device__ __forceinline__ void load_xv8(const float* x, float4 (&xv)[8]) {
 
 // (AMD port) a lane's part of a row's dot for UD-IQ4_XS's layer 20-23 expert types: Q5_0 and IQ4_NL a block of 32 a
 // lane (2-byte loads: the blocks are 22 / 18 bytes), Q4_K a 256-block across the warp (as Q5_K); xs padded (xp)
+// (AMD port, IK2_KPAIR) Q5_K / Q4_K rows: a lane a 64-value pair of sub-blocks (both nibbles of 32 qs bytes), its
+// codes, high bits and scales in 16-byte loads that do not wait on each other - not a warp walking the 256-value blocks
+// one after the other with byte loads. The same values; sums in another order (the gate decides).
+__constant__ int c_kpair = 0;
+template <bool Q5>
+__device__ __forceinline__ float kpair_dot(const uint8_t* w, const float* xs, int K) {
+    constexpr int BS = Q5 ? 176 : 144, QS = Q5 ? 48 : 16;
+    const int lane = threadIdx.x & 31, np = (K / 256) * 4;
+    float acc = 0.0f;
+    for (int p = lane; p < np; p += 32) {
+        const int bi = p >> 2, j = p & 3;
+        const uint8_t* b = w + (size_t) bi * BS;
+        const uint32_t dm = __ldg((const uint32_t*) b);
+        const uint32_t s4[3] = {__ldg((const uint32_t*) (b + 4)), __ldg((const uint32_t*) (b + 8)), __ldg((const uint32_t*) (b + 12))};
+        const uint4 q0 = __ldg((const uint4*) (b + QS + 32 * j)), q1 = __ldg((const uint4*) (b + QS + 32 * j + 16));
+        uint4 h0 = make_uint4(0, 0, 0, 0), h1 = h0;
+        if constexpr (Q5) { h0 = __ldg((const uint4*) (b + 16)); h1 = __ldg((const uint4*) (b + 32)); }
+        const float d = half_bits_to_float((uint16_t) (dm & 0xFFFFu)), mn = half_bits_to_float((uint16_t) (dm >> 16));
+        int sc[2], m[2];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int is = 2 * j + h;
+#define KQB(i) ((int) ((s4[(i) >> 2] >> (8 * ((i) & 3))) & 0xFFu))
+            if (is < 4) { sc[h] = KQB(is) & 63; m[h] = KQB(is + 4) & 63; }
+            else { const int qh_ = KQB(is + 4); sc[h] = (qh_ & 0xF) | ((KQB(is - 4) >> 6) << 4); m[h] = (qh_ >> 4) | ((KQB(is) >> 6) << 4); }
+#undef KQB
+        }
+        const uint32_t qw[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+        const uint32_t hw[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
+        const float* x0 = xs + (bi * 8 + 2 * j) * 36;
+        const float* x1 = x0 + 36;
+        float a0 = 0.0f, a1 = 0.0f, sx0 = 0.0f, sx1 = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float4 xa = *(const float4*) (x0 + 4 * k), xb = *(const float4*) (x1 + 4 * k);
+            const float xav[4] = {xa.x, xa.y, xa.z, xa.w}, xbv[4] = {xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const uint32_t q = (qw[k] >> (8 * e)) & 0xFFu;
+                int v0 = (int) (q & 0xFu), v1 = (int) (q >> 4);
+                if constexpr (Q5) {
+                    const uint32_t hb = (hw[k] >> (8 * e)) & 0xFFu;
+                    v0 += (int) ((hb >> (2 * j)) & 1u) << 4;
+                    v1 += (int) ((hb >> (2 * j + 1)) & 1u) << 4;
+                }
+                a0 = fmaf((float) v0, xav[e], a0); sx0 += xav[e];
+                a1 = fmaf((float) v1, xbv[e], a1); sx1 += xbv[e];
+            }
+        }
+        acc += d * ((float) sc[0] * a0 + (float) sc[1] * a1) - mn * ((float) m[0] * sx0 + (float) m[1] * sx1);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    return acc;
+}
+// (AMD port, IK2_KPAIR) Q5_0 rows: a lane a 22-byte block read as 6 aligned dwords (then byte-aligned in registers)
+// instead of 11 two-byte loads; the same arithmetic in the same order as row_dot_ext (the same bits). Needs a 4-aligned
+// row and an even block count (the one dword read past a block then stays in the row).
+__device__ __forceinline__ float q50_dot_fast(const uint8_t* w, const float* xs, int K, int lane) {
+    float acc = 0.0f;
+    const int nb = K / 32;
+    for (int bi = lane; bi < nb; bi += 32) {
+        const uint8_t* b = w + (size_t) bi * 22;
+        const uint32_t* a = (const uint32_t*) ((uintptr_t) b & ~(uintptr_t) 3);
+        const bool odd = ((uintptr_t) b & 3) != 0;
+        uint32_t W[6];
+#pragma unroll
+        for (int i = 0; i < 6; ++i) W[i] = __ldg(a + i);
+        uint32_t U[6];
+#pragma unroll
+        for (int i = 0; i < 5; ++i) U[i] = odd ? __builtin_amdgcn_alignbyte(W[i + 1], W[i], 2) : W[i];
+        U[5] = odd ? (W[5] >> 16) : W[5];
+        const float d = h2f((uint16_t) (U[0] & 0xFFFFu));
+        const uint32_t qh = (U[0] >> 16) | (U[1] << 16);
+        const uint32_t Q[4] = {__builtin_amdgcn_alignbyte(U[2], U[1], 2), __builtin_amdgcn_alignbyte(U[3], U[2], 2),
+                               __builtin_amdgcn_alignbyte(U[4], U[3], 2), __builtin_amdgcn_alignbyte(U[5], U[4], 2)};
+        const float* x = xs + bi * 36;
+        float sum = 0.0f;
+#pragma unroll
+        for (int j2 = 0; j2 < 8; ++j2) {
+            const uint32_t two = (Q[j2 >> 1] >> (16 * (j2 & 1))) & 0xFFFFu;
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int j = 2 * j2 + h;
+                const uint32_t q = (two >> (8 * h)) & 0xFFu;
+                const float v0 = (float) ((int) ((q & 0xF) | (((qh >> j) & 1u) << 4)) - 16);
+                const float v1 = (float) ((int) ((q >> 4) | (((qh >> (j + 16)) & 1u) << 4)) - 16);
+                sum = fmaf(v0, x[j], sum);
+                sum = fmaf(v1, x[j + 16], sum);
+            }
+        }
+        acc = fmaf(d, sum, acc);
+    }
+    return acc;
+}
 __device__ __forceinline__ float row_dot_ext(int type, const uint8_t* w, const float* xs, int K, int lane) {
     float acc = 0.0f;
     if (type == kQ5_0 || type == kIQ4_NL) {
@@ -2507,6 +2602,7 @@ __device__ __forceinline__ float row_dot_ext(int type, const uint8_t* w, const f
 }
 // a warp's dot of one row of K values (blocks of `type` from w) with xs (shared, padded: xp), every lane gets it
 __device__ float row_dot(int type, const uint8_t* w, const float* xs, int K) {
+    if ((type == kQ5_K || type == kQ4_K) && c_kpair) return type == kQ5_K ? kpair_dot<true>(w, xs, K) : kpair_dot<false>(w, xs, K);
     const int lane = threadIdx.x & 31;
     float acc = 0.0f;
     if (type == kNVFP4) {
@@ -2651,6 +2747,8 @@ __device__ float row_dot(int type, const uint8_t* w, const float* xs, int K) {
             acc += iq3 ? iq3xxs_sub_dot(w + (size_t) (sb >> 3) * 98, sb & 7, xv)
                        : iq4xs_sub_dot(w + (size_t) (sb >> 3) * 136, sb & 7, xv);
         }
+    } else if (type == kQ5_0 && c_kpair && (K / 32) % 2 == 0 && ((uintptr_t) w & 3) == 0) {
+        acc = q50_dot_fast(w, xs, K, lane);
     } else if (type == kQ5_0 || type == kIQ4_NL || type == kQ4_K) {
         acc = row_dot_ext(type, w, xs, K, lane);
     } else {
@@ -3401,6 +3499,11 @@ __device__ float row_dot_gsq(const uint8_t* w, const float* xs, int K, const voi
 
 // Single-pass dot of two weight rows (w0, w1) of the same quant type against xs (reading xs once for both rows).
 __device__ void row_dot_2(int type, const uint8_t* wg, const uint8_t* wu, const float* xs, int K, float& og, float& ou) {
+    if ((type == kQ5_K || type == kQ4_K) && c_kpair) {
+        og = type == kQ5_K ? kpair_dot<true>(wg, xs, K) : kpair_dot<false>(wg, xs, K);
+        ou = type == kQ5_K ? kpair_dot<true>(wu, xs, K) : kpair_dot<false>(wu, xs, K);
+        return;
+    }
     if (type == kQ5_0 || type == kIQ4_NL || type == kQ4_K) {   // (AMD port: the rows one after the other)
         og = row_dot(type, wg, xs, K);
         ou = row_dot(type, wu, xs, K);
@@ -3745,6 +3848,18 @@ __device__ __forceinline__ float nv_limb_dot2(const uint8_t* row, int sub, const
         lo = __dp4a(val, x.low[j], lo);
     }
     return float(128 * hi + lo) * x.scale * ue4m3(b[sub % 4]);
+}
+// nv_limb_dot2 on codes and a scale byte already in registers (same arithmetic, same bits)
+__device__ __forceinline__ float nv_limb_dot2w(uint2 w, uint32_t scb, const NvInput& x) {
+    int hi = 0, lo = 0;
+    const uint32_t wd[2] = {w.x, w.y};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int val = nv_codes_i8(wd[j / 2] >> (16 * (j % 2)));
+        hi = __dp4a(val, x.high[j], hi);
+        lo = __dp4a(val, x.low[j], lo);
+    }
+    return float(128 * hi + lo) * x.scale * ue4m3((uint8_t) scb);
 }
 // nv_limb_mv for NVFP4 (Gate: a warp a row's gate and up; down: a row pair), the packed input staged in LDS once a
 // block and RW row units a warp; IK2_LIMB2=0: nv_limb_mv as it was
@@ -4230,24 +4345,58 @@ __device__ __forceinline__ int pipe_signal(int* c) {   // (every wave's stores f
 // expert's gate / up only: no drain and refill of the GPU between the two.  The blocks of a dispatch start in order, so every
 // block waited for has started before its waiter; the wait is bounded all the same (then NaN: seen, not silent).
 // cnt: [S] gate / up blocks done, [S] down blocks done; the last down block of an expert sets both back to 0.
+template <int LB>
 __global__ void __launch_bounds__(128)
 experts_pipe_kernel(const uint8_t* const* blobs, const NvInput* packed, size_t off_up, size_t off_down, int C, int F, int S,
                     const float* sg, const float* su, float gcap, float ucap, uint16_t* hidden, float* y, int* cnt,
                     const int* inv, const float* wt, float* hist, const float* wc4, const float* res, float* out) {
     extern __shared__ uint4 pipe_sm[];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const int nG = (F + 7) / 8, nD = (C + 15) / 16, bid = blockIdx.x;
+    constexpr int RU = (LB & 4) ? 4 : 2;   // gate / up rows a warp (LB bit 4: 4, half the blocks)
+    const int nG = (F + 4 * RU - 1) / (4 * RU), nD = (C + 15) / 16, bid = blockIdx.x;
     if (bid < S * nG) {
         const int slot = bid / nG, b0 = bid % nG, nsub = C / 16, stride = C / 64 * 36;
         NvInput* xs = (NvInput*) pipe_sm;
         for (int i = tid; i < nsub; i += 128) xs[i] = packed[i];
         __syncthreads();
-        for (int u = 0; u < 2; ++u) {
-            const int r = (b0 * 4 + warp) * 2 + u;
+        constexpr int MS = 5;   // (LB: up to 5 sub-blocks a lane, C <= 2560)
+        uint2 wv[2][2][MS];
+        uint32_t sc[2][2][MS];
+        if constexpr ((LB & 1) != 0) {
+#pragma unroll
+            for (int u = 0; u < 2; ++u) {
+                const int r = min((b0 * 4 + warp) * 2 + u, F - 1);
+                const uint8_t* row = blobs[slot] + (size_t) r * stride;
+#pragma unroll
+                for (int m = 0; m < 2; ++m) {
+                    const uint8_t* base = m ? row + off_up : row;
+#pragma unroll
+                    for (int i = 0; i < MS; ++i) {
+                        const int sb = min(lane + 32 * i, nsub - 1);
+                        const uint8_t* bb = base + 36 * (sb / 4);
+                        wv[u][m][i] = __ldg((const uint2*) (bb + 4 + 8 * (sb % 4)));
+                        sc[u][m][i] = bb[sb % 4];
+                    }
+                }
+            }
+        }
+        for (int u = 0; u < RU; ++u) {
+            const int r = (b0 * 4 + warp) * RU + u;
             if (r >= F) break;
             const uint8_t* row = blobs[slot] + (size_t) r * stride;
             const uint8_t* second = row + off_up;
             float a = 0, b = 0;
+            if constexpr ((LB & 1) != 0 && RU == 2) {
+#pragma unroll
+                for (int i = 0; i < MS; ++i) {
+                    const int sb = lane + 32 * i;
+                    if (sb < nsub) {
+                        const NvInput z = xs[sb];
+                        a += nv_limb_dot2w(wv[u][0][i], sc[u][0][i], z);
+                        b += nv_limb_dot2w(wv[u][1][i], sc[u][1][i], z);
+                    }
+                }
+            } else
             for (int s = lane; s < nsub; s += 32) {
                 const NvInput z = xs[s];
                 a += nv_limb_dot2(row, s, z);
@@ -4286,16 +4435,54 @@ experts_pipe_kernel(const uint8_t* const* blobs, const NvInput* packed, size_t o
         return;
     }
     const int d = bid - S * nG, s = d / nD, b0 = d % nD, nsub = F / 16, rb = F / 64 * 36;
+    const uint8_t* w = blobs[s] + off_down;
+    constexpr int MD = 4;   // (LB: up to 4 sub-blocks a lane, F <= 2048)
+    uint2 dv[4][MD];
+    uint32_t ds[4][MD];
+    if constexpr ((LB & 2) != 0) {   // (the weights do not depend on the hidden: their loads go out before the wait's data is read)
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int row = min((b0 * 4 + warp) * 4 + q, C - 1);
+            const uint8_t* wr = w + (size_t) row * rb;
+#pragma unroll
+            for (int i = 0; i < MD; ++i) {
+                const int sb = min(lane + 32 * i, nsub - 1);
+                const uint8_t* p = wr + (size_t) (sb >> 2) * 36;
+                ds[q][i] = __ldg((const uint32_t*) p) >> (8 * (sb & 3));
+                dv[q][i] = __ldg((const uint2*) (p + 4 + (sb & 3) * 8));
+            }
+        }
+    }
     const bool late = pipe_wait(cnt + s, nG, (int*) pipe_sm);
     {
         const uint4* src = (const uint4*) (hidden + (size_t) s * F);
         for (int i = tid; i < F / 8; i += 128) pipe_sm[i] = src[i];
     }
     __syncthreads();
-    const uint8_t* w = blobs[s] + off_down;
     for (int j = 0; j < 4; j += 2) {
         const int row = (b0 * 4 + warp) * 4 + j;
         if (row >= C) break;
+        if constexpr ((LB & 2) != 0) {
+            const bool two = row + 1 < C;
+            float a0 = 0.0f, a1 = 0.0f;
+#pragma unroll
+            for (int i = 0; i < MD; ++i) {
+                const int sb = lane + 32 * i;
+                if (sb < nsub) {
+                    const uint4 xa = pipe_sm[2 * sb], xb = pipe_sm[2 * sb + 1];
+                    a0 = fmaf(ue4m3((uint8_t) ds[j][i]), nv_sub_dot2(dv[j][i].x, dv[j][i].y, xa, xb), a0);
+                    a1 = fmaf(ue4m3((uint8_t) ds[j + 1][i]), nv_sub_dot2(dv[j + 1][i].x, dv[j + 1][i].y, xa, xb), a1);
+                }
+            }
+            a0 = wsum(a0);
+            a1 = wsum(a1);
+            if (late) a0 = a1 = NAN;
+            if (lane == 0) {
+                y[(size_t) s * C + row] = a0;
+                if (two) y[(size_t) s * C + row + 1] = a1;
+            }
+            continue;
+        }
         const bool two = row + 1 < C;
         const uint8_t* w0 = w + (size_t) row * rb;
         const uint8_t* w1 = two ? w0 + rb : w0;
@@ -7857,6 +8044,7 @@ static bool tok_i8_on(int ty) {
                                                               //  on the same int8 sums - gi8q - is 21 vs 31 ms)
 }
 void set_tok_i8_auto(bool on) { g_tok_i8_auto = on; }
+void set_kpair(bool on) { const int v = on ? 1 : 0; (void) cudaMemcpyToSymbol(c_kpair, &v, sizeof v); }
 static bool tok_ty_ok(int t) {   // (AMD port) a type the token kernels take at compile time
     static const bool on = !(getenv("IK2_TOKTY") && !atoi(getenv("IK2_TOKTY")));
     static const bool xs = !(getenv("IK2_TOK_IQ4XS") && !atoi(getenv("IK2_TOK_IQ4XS")));   // (IQ4_XS experts; =0 off)
@@ -7914,8 +8102,19 @@ void experts_pipe(const uint8_t* const* blob, size_t off_up, size_t off_down, in
                   const float* sg, const float* su, float gcap, float ucap, void* packed, int* cnt, cudaStream_t s, const int* inv,
                   const float* wt, float* hist, const float* wc4, const float* res, float* out) {
     const size_t sm = std::max((size_t) (C / 16) * sizeof(NvInput), (size_t) F * 2);
-    experts_pipe_kernel<<<(unsigned) (S * ((F + 7) / 8 + (C + 15) / 16) + (out ? (C + 127) / 128 : 0)), 128, (sm + 15) / 16 * 16, s>>>(
-        blob, (const NvInput*) packed, off_up, off_down, C, F, S, sg, su, gcap, ucap, h, y, cnt, inv, wt, hist, wc4, res, out);
+    static const int lb = getenv("IK2_PIPE_LB") ? atoi(getenv("IK2_PIPE_LB")) : 0;   // bit 1 gate/up, bit 2 down
+    const int ru = (lb & 4) ? 4 : 2;
+    const unsigned nb = (unsigned) (S * ((F + 4 * ru - 1) / (4 * ru) + (C + 15) / 16) + (out ? (C + 127) / 128 : 0));
+#define IK2_PIPE_K(V) experts_pipe_kernel<V><<<nb, 128, (sm + 15) / 16 * 16, s>>>(             blob, (const NvInput*) packed, off_up, off_down, C, F, S, sg, su, gcap, ucap, h, y, cnt, inv, wt, hist, wc4, res, out)
+    if (lb && C / 16 <= 32 * 5 && F / 16 <= 32 * 4) { if (lb == 1) IK2_PIPE_K(1); else if (lb == 2) IK2_PIPE_K(2); else if (lb == 3) IK2_PIPE_K(3);
+        else if (lb == 4) IK2_PIPE_K(4); else IK2_PIPE_K(6); }
+    else if (false)
+        experts_pipe_kernel<1><<<nb, 128, (sm + 15) / 16 * 16, s>>>(
+            blob, (const NvInput*) packed, off_up, off_down, C, F, S, sg, su, gcap, ucap, h, y, cnt, inv, wt, hist, wc4, res, out);
+    else
+        experts_pipe_kernel<0><<<nb, 128, (sm + 15) / 16 * 16, s>>>(
+            blob, (const NvInput*) packed, off_up, off_down, C, F, S, sg, su, gcap, ucap, h, y, cnt, inv, wt, hist, wc4, res, out);
+#undef IK2_PIPE_K
     check("experts_pipe");
 }
 #endif

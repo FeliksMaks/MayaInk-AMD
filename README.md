@@ -45,6 +45,8 @@ reference before it was published.
 | 1.2.0 | 8060S: relative bias computed inside the prompt attention | 8060S prompt 1,426 -> 1,621 tok/s at 4K, 1,236 -> 1,368 at 32K |
 | 1.3.0 | Loop gates' down products and mix in one pass | Prompt at 4K: RX 7900 XT +3.3%, 8060S +6.9% |
 | 1.4.0 | ISTA-DASLab's GSQ-RCO file; its dense weights as Q8_0, compiled IQ3_XXS / IQ4_NL expert kernels | GSQ decode RX 7900 XT 65 -> 103 tok/s, 8060S 34 -> 43; RX 7800 XT 16 GB: 83 tok/s |
+| 1.5.0 | Speculative decoding with the DFlash2 drafter (GSQ-RCO file) | GSQ RX 7900 XT code ~100 -> 114-127 tok/s, 8060S ~43 -> 60-62 |
+| 1.5.1 | UD file: faster Q5_K / Q4_K / Q5_0 expert rows (layers 20-23) | UD decode RX 7900 XT 110.1 -> 112.3 tok/s, 8060S 48.0 -> 49.0 |
 
 For reference, the same UD file on strata-inkling 0.1.67 (RX 7900 XT): 2,030 tok/s prompt at 4K and 71 tok/s decode.
 

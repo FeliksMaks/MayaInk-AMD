@@ -5076,6 +5076,10 @@ int main(int argc, char** argv) {
                         t == k::kQ2_0)
                         k::set_tok_i8_auto(true);
                 }
+                if (Ly.ty[r] == k::kQ5_K || Ly.ty[r] == k::kQ4_K) {
+                    static const bool kp = !(getenv("IK2_KPAIR") && !atoi(getenv("IK2_KPAIR")));   // (default on; =0 off)
+                    if (kp) k::set_kpair(true);
+                }
                 Ly.eb[r] = per / nr;
                 Ly.stride[r] = per;
                 Ly.scale[r] = sc;

@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.5.1 - 2026-12-01
+
+- UD-IQ4_XS: the experts of layers 20-23 (Q5_K / Q4_K gate and up, Q5_0 down) read their weights in 16-byte loads that
+  do not wait on each other: a lane takes a 64-value pair of sub-blocks of a Q5_K / Q4_K row, and a Q5_0 block comes in
+  as aligned dwords instead of two-byte loads. Those three layer visits: ~0.36 -> ~0.29 ms each on an RX 7900 XT.
+  Decode (greedy, 256 tokens, 3 alternating rounds, medians): RX 7900 XT 110.1 -> 112.3 tok/s (prose) and 109.9 ->
+  111.8 (code); Radeon 8060S 48.0 -> 49.0. The same tokens on every prompt; the llama.cpp reference check unchanged.
+  `IK2_KPAIR=0` restores 1.5.0's kernels. The GSQ-RCO file has no such experts and is unchanged.
+
 ## 1.5.0 - 2026-11-30
 
 - Speculative decoding with the DFlash2 drafter (`--draft <folder>`, `-Draft` in `run.ps1` / `serve.ps1`): the drafter's
