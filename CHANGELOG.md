@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.5.2 - 2026-12-02
+
+- The output head's row dot (Q6_K, 201K rows) keeps three 256-value blocks' loads in flight (the block loop unrolled
+  by 3; the sums in the same order, so the same tokens). RX 7900 XT, greedy, 256 tokens: UD 112.7 -> 113.2 tok/s and
+  GSQ-RCO 100.4 -> 101.3 (medians of alternating runs); with the DFlash2 drafter, code 135.9 / 122.3 -> 140.0 / 135.6
+  and prose 128.7 / 126.4 -> 130.8 / 129.4 (two runs each). Radeon 8060S: unchanged within run-to-run noise.
+- New opt-in timing switches for developers (`IK2_ATTN_SPLITS`, `IK2_PIPE_ROUTE`); defaults unchanged.
+
 ## 1.5.1 - 2026-12-01
 
 - UD-IQ4_XS: the experts of layers 20-23 (Q5_K / Q4_K gate and up, Q5_0 down) read their weights in 16-byte loads that

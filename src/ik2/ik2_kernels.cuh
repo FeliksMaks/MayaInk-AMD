@@ -61,6 +61,7 @@ bool dense_f16_rdna(const uint16_t* W, int N, int K, const uint16_t* x16, int T,
 void set_tok_i8_auto(bool on);
 /// (AMD port) IK2_KPAIR=1: Q5_K / Q4_K token rows a lane a sub-block pair (16-byte loads)
 void set_kpair(bool on);
+void empty_launches(int n, cudaStream_t s);
 void mv_blocks_multi(int type, const uint8_t* W, int N, int K, const uint16_t* x16, int T, float* y, int ldy,
                      cudaStream_t s);
 /// (AMD port) dst[0 .. n) = src[0 .. n), 4-byte words, on the device (either side may be pinned host memory)
@@ -224,10 +225,16 @@ void loop_gate_blend(const float* x, const float* m, const float* f, const float
 /// Scratch uses nine float-sized words per 16 inputs, one row for gate/up or S rows for down.
 /// A fused router can provide the gate input already packed.
 /// (AMD port) one token's S NVFP4 experts, gate / up and down in one dispatch (packed: the limbs of x; cnt [2 S] zeros)
+/// (AMD port, IK2_PIPE_ROUTE) the router's product and routing folded into experts_pipe's first blocks
+struct PipeRoute {
+    const uint16_t* Wr; const float* x; float* logits; const float* bias; int E; float scale;
+    const uint8_t* const* tab; const float* sg_t; const float* su_t; const float* sd_t;
+    int* top; float* w; const uint8_t** blob; int* tok; int* inv; float* sg; float* su; float* wt;
+};
 void experts_pipe(const uint8_t* const* blob, size_t off_up, size_t off_down, int C, int F, int S, uint16_t* h, float* y,
                   const float* sg, const float* su, float gcap, float ucap, void* packed, int* cnt, cudaStream_t s,
                   const int* inv = nullptr, const float* wt = nullptr, float* hist = nullptr,
-                  const float* wc4 = nullptr, const float* res = nullptr, float* out = nullptr);
+                  const float* wc4 = nullptr, const float* res = nullptr, float* out = nullptr, const PipeRoute* route = nullptr);
 void expert_limb_mv(bool gate, const uint8_t* const* blob, size_t offset, int C, int F, int S, const float* x,
                     uint16_t* h, float* y, const float* sg, const float* su, float gcap, float ucap, void* scratch,
                     cudaStream_t stream, bool q8 = false, bool packed = false);

@@ -1,4 +1,4 @@
-// src/ik2/ik2_kernels.cu - maya-ik2's kernels (the interface and the conventions: ik2_kernels.cuh).
+﻿// src/ik2/ik2_kernels.cu - maya-ik2's kernels (the interface and the conventions: ik2_kernels.cuh).
 #include "ik2_kernels.cuh"
 #include "ik2_iq_tables.h"
 #include "ik2_iq_grids.h"   // (AMD port: the GSQ-RCO files' i-quant grids, ggml's)
@@ -2601,6 +2601,9 @@ __device__ __forceinline__ float row_dot_ext(int type, const uint8_t* w, const f
     return acc;
 }
 // a warp's dot of one row of K values (blocks of `type` from w) with xs (shared, padded: xp), every lane gets it
+#ifndef IK2_Q6K_UNROLL
+#define IK2_Q6K_UNROLL 3   // (AMD port: the head's Q6_K rows, three blocks' loads in flight)
+#endif
 __device__ float row_dot(int type, const uint8_t* w, const float* xs, int K) {
     if ((type == kQ5_K || type == kQ4_K) && c_kpair) return type == kQ5_K ? kpair_dot<true>(w, xs, K) : kpair_dot<false>(w, xs, K);
     const int lane = threadIdx.x & 31;
@@ -2660,6 +2663,9 @@ __device__ float row_dot(int type, const uint8_t* w, const float* xs, int K) {
         const int nb = K / 256;
         const int n = lane >> 4, l0 = (lane * 4) & 63, lq = l0 & 31, up = l0 >> 5;
         const int shl = up ? 2 : 0, shh = up ? 6 : 4;
+#if IK2_Q6K_UNROLL
+#pragma unroll IK2_Q6K_UNROLL
+#endif
         for (int bi = 0; bi < nb; ++bi) {
             const uint8_t* b = w + (size_t) bi * 210;
             const uint32_t ql = __ldg((const uint32_t*) (b + n * 64 + l0));
@@ -4349,14 +4355,93 @@ template <int LB>
 __global__ void __launch_bounds__(128)
 experts_pipe_kernel(const uint8_t* const* blobs, const NvInput* packed, size_t off_up, size_t off_down, int C, int F, int S,
                     const float* sg, const float* su, float gcap, float ucap, uint16_t* hidden, float* y, int* cnt,
-                    const int* inv, const float* wt, float* hist, const float* wc4, const float* res, float* out) {
+                    const int* inv, const float* wt, float* hist, const float* wc4, const float* res, float* out, PipeRoute R) {
     extern __shared__ uint4 pipe_sm[];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    // (AMD port, IK2_PIPE_ROUTE) blocks [0, nR): the router's logits (mv_f16_batch_kernel<4, 24>'s sums), the last of
+    // them routes as route_token_kernel's block 0 (the same picks and weights to the bit) and raises cnt[49]
+    const int nR = R.Wr ? (R.E + 3) / 4 : 0;
+    if ((int) blockIdx.x < nR) {
+        const int row = blockIdx.x * 4 + warp;
+        if (row < R.E) {
+            const uint16_t* wr = R.Wr + (size_t) row * C;
+            float a = 0.0f;
+            for (int i = lane; i < C; i += 32 * 24) {
+                uint16_t wv[24];
+                float xv[24];
+#pragma unroll
+                for (int b = 0; b < 24; ++b) wv[b] = __ldg(wr + i + 32 * b);
+#pragma unroll
+                for (int b = 0; b < 24; ++b) xv[b] = __ldg(R.x + i + 32 * b);
+#pragma unroll
+                for (int b = 0; b < 24; ++b) a += h2f(wv[b]) * xv[b];
+            }
+            a = wsum(a);
+            if (lane == 0) R.logits[row] = a;
+        }
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+        __syncthreads();
+        int* flag = (int*) pipe_sm;
+        if (tid == 0) flag[0] = __hip_atomic_fetch_add(cnt + 48, 1, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == nR - 1;
+        __syncthreads();
+        if (!flag[0]) return;
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+        float* val = (float*) pipe_sm + 4;
+        uint32_t* picked = (uint32_t*) (val + R.E);
+        float* sig = (float*) (picked + 4);
+        const int e = tid, Kp = S;
+        const float sl = e < R.E ? 1.0f / (1.0f + expf(-__hip_atomic_load(R.logits + e, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT))) : 0.0f;
+        const float v = e < R.E ? sl + __ldg(R.bias + e) : -INFINITY;
+        if (e < R.E) val[e] = v;
+        __syncthreads();
+        int rank = 0;
+        for (int j = 0; j < R.E; ++j) {
+            const float o = val[j];
+            rank += (o > v || (o == v && j < e)) ? 1 : 0;
+        }
+        const bool pick = e < R.E && rank < Kp;
+        const uint32_t mine = __ballot_sync(0xffffffffu, pick);
+        if (lane == 0) picked[warp] = mine;
+        __syncthreads();
+        int pos = __popc(mine & ((1u << lane) - 1u));
+        for (int ww = 0; ww < warp; ++ww) pos += __popc(picked[ww]);
+        if (pick) sig[pos] = sl;
+        __syncthreads();
+        if (e == 0) {
+            float sum = 0.0f;
+            for (int k = 0; k < Kp; ++k) sum += sig[k];
+            sig[Kp] = sum;
+        }
+        __syncthreads();
+        if (pick) {
+            const float wk = sl / (sig[Kp] + 1e-20f) * R.scale;
+            R.top[pos] = e;
+            R.w[pos] = wk;
+            R.blob[pos] = R.tab[e];
+            R.tok[pos] = 0;
+            R.inv[pos] = pos;
+            R.sg[pos] = R.sg_t ? R.sg_t[e] : 1.0f;
+            R.su[pos] = R.su_t ? R.su_t[e] : 1.0f;
+            R.wt[pos] = wk * (R.sd_t ? R.sd_t[e] : 1.0f);
+        }
+        for (int i = tid; i < C / 16; i += 128) pack_limbs<true>(R.x, nullptr, C, (NvInput*) packed, i, 0, false);
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+        __syncthreads();
+        if (tid == 0) __hip_atomic_store(cnt + 49, 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        return;
+    }
     constexpr int RU = (LB & 4) ? 4 : 2;   // gate / up rows a warp (LB bit 4: 4, half the blocks)
-    const int nG = (F + 4 * RU - 1) / (4 * RU), nD = (C + 15) / 16, bid = blockIdx.x;
+    const int nG = (F + 4 * RU - 1) / (4 * RU), nD = (C + 15) / 16, bid = blockIdx.x - nR;
     if (bid < S * nG) {
         const int slot = bid / nG, b0 = bid % nG, nsub = C / 16, stride = C / 64 * 36;
         NvInput* xs = (NvInput*) pipe_sm;
+        bool rlate = false;
+        if (nR) {   // (wait for the routing, then pack the input here: route_token's blocks 1.. did that before)
+            rlate = pipe_wait(cnt + 49, 1, (int*) pipe_sm);
+            for (int i = tid; i < nsub; i += 128) xs[i] = packed[i];
+            if (tid == 0 && __hip_atomic_fetch_add(cnt + 50, 1, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == S * nG - 1)
+                cnt[48] = 0, cnt[49] = 0, cnt[50] = 0;   // (every gate / up block is past the wait)
+        } else
         for (int i = tid; i < nsub; i += 128) xs[i] = packed[i];
         __syncthreads();
         constexpr int MS = 5;   // (LB: up to 5 sub-blocks a lane, C <= 2560)
@@ -4406,7 +4491,7 @@ experts_pipe_kernel(const uint8_t* const* blobs, const NvInput* packed, size_t o
             b = wsum(b);
             if (lane == 0) {
                 const float g = a * (sg ? sg[slot] : 1.f), uu = b * (su ? su[slot] : 1.f);
-                hidden[(size_t) slot * F + r] =
+                hidden[(size_t) slot * F + r] = rlate ? f2h(NAN) :
                     f2h(gcap * tanhf(g / gcap) * (1.f / (1.f + expf(-g))) * ucap * tanhf(uu / ucap));
             }
         }
@@ -6071,7 +6156,10 @@ __global__ void mv_q8p_kernel(const int8_t* __restrict__ q, const uint16_t* __re
                                         : (unsigned) (row - a1.r0) < (unsigned) a1.n ? a1.x
                                                                                      : x);
     float acc = 0.0f;
-#pragma unroll 4
+#ifndef IK2_Q8P_UNROLL
+#define IK2_Q8P_UNROLL 4   // (AMD port: 6 measured, no clear gain)
+#endif
+#pragma unroll IK2_Q8P_UNROLL
     for (int it = 0, n_it = K >> 7; it < n_it; ++it) {
         const uint32_t w = __ldg(qr + it * 32 + lane);
         const float4 xv = __ldg(x4 + it * 32 + lane);
@@ -8044,6 +8132,8 @@ static bool tok_i8_on(int ty) {
                                                               //  on the same int8 sums - gi8q - is 21 vs 31 ms)
 }
 void set_tok_i8_auto(bool on) { g_tok_i8_auto = on; }
+__global__ void ik2_empty_kernel() {}
+void empty_launches(int n, cudaStream_t s) { for (int i = 0; i < n; ++i) ik2_empty_kernel<<<1, 32, 0, s>>>(); }   // (timing probe)
 void set_kpair(bool on) { const int v = on ? 1 : 0; (void) cudaMemcpyToSymbol(c_kpair, &v, sizeof v); }
 static bool tok_ty_ok(int t) {   // (AMD port) a type the token kernels take at compile time
     static const bool on = !(getenv("IK2_TOKTY") && !atoi(getenv("IK2_TOKTY")));
@@ -8100,20 +8190,23 @@ void launch_experts_down(const uint8_t* const* blob, int S, int ty_down, size_t 
 #ifdef IK2_HIP
 void experts_pipe(const uint8_t* const* blob, size_t off_up, size_t off_down, int C, int F, int S, uint16_t* h, float* y,
                   const float* sg, const float* su, float gcap, float ucap, void* packed, int* cnt, cudaStream_t s, const int* inv,
-                  const float* wt, float* hist, const float* wc4, const float* res, float* out) {
-    const size_t sm = std::max((size_t) (C / 16) * sizeof(NvInput), (size_t) F * 2);
+                  const float* wt, float* hist, const float* wc4, const float* res, float* out, const PipeRoute* route) {
+    PipeRoute R{};
+    if (route) R = *route;
+    const unsigned nR = route ? (unsigned) ((R.E + 3) / 4) : 0u;
+    const size_t sm = std::max(std::max((size_t) (C / 16) * sizeof(NvInput), (size_t) F * 2), (size_t) (R.E + 16 + S + 1) * 4);
     static const int lb = getenv("IK2_PIPE_LB") ? atoi(getenv("IK2_PIPE_LB")) : 0;   // bit 1 gate/up, bit 2 down
     const int ru = (lb & 4) ? 4 : 2;
-    const unsigned nb = (unsigned) (S * ((F + 4 * ru - 1) / (4 * ru) + (C + 15) / 16) + (out ? (C + 127) / 128 : 0));
-#define IK2_PIPE_K(V) experts_pipe_kernel<V><<<nb, 128, (sm + 15) / 16 * 16, s>>>(             blob, (const NvInput*) packed, off_up, off_down, C, F, S, sg, su, gcap, ucap, h, y, cnt, inv, wt, hist, wc4, res, out)
+    const unsigned nb = nR + (unsigned) (S * ((F + 4 * ru - 1) / (4 * ru) + (C + 15) / 16) + (out ? (C + 127) / 128 : 0));
+#define IK2_PIPE_K(V) experts_pipe_kernel<V><<<nb, 128, (sm + 15) / 16 * 16, s>>>(             blob, (const NvInput*) packed, off_up, off_down, C, F, S, sg, su, gcap, ucap, h, y, cnt, inv, wt, hist, wc4, res, out, R)
     if (lb && C / 16 <= 32 * 5 && F / 16 <= 32 * 4) { if (lb == 1) IK2_PIPE_K(1); else if (lb == 2) IK2_PIPE_K(2); else if (lb == 3) IK2_PIPE_K(3);
         else if (lb == 4) IK2_PIPE_K(4); else IK2_PIPE_K(6); }
     else if (false)
         experts_pipe_kernel<1><<<nb, 128, (sm + 15) / 16 * 16, s>>>(
-            blob, (const NvInput*) packed, off_up, off_down, C, F, S, sg, su, gcap, ucap, h, y, cnt, inv, wt, hist, wc4, res, out);
+            blob, (const NvInput*) packed, off_up, off_down, C, F, S, sg, su, gcap, ucap, h, y, cnt, inv, wt, hist, wc4, res, out, R);
     else
         experts_pipe_kernel<0><<<nb, 128, (sm + 15) / 16 * 16, s>>>(
-            blob, (const NvInput*) packed, off_up, off_down, C, F, S, sg, su, gcap, ucap, h, y, cnt, inv, wt, hist, wc4, res, out);
+            blob, (const NvInput*) packed, off_up, off_down, C, F, S, sg, su, gcap, ucap, h, y, cnt, inv, wt, hist, wc4, res, out, R);
 #undef IK2_PIPE_K
     check("experts_pipe");
 }

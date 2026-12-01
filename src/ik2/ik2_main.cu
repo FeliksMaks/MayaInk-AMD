@@ -2788,6 +2788,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
             }
         }
         KM(4);
+        { static const int ne = getenv("IK2_EMPTYK") ? atoi(getenv("IK2_EMPTYK")) : 0; if (ne) k::empty_launches(ne, g_s); }   // (timing probe)
         static const bool fuse_router = getenv("IK2_FUSE_ROUTER") && atoi(getenv("IK2_FUSE_ROUTER"));   // (AMD port: neutral on a 7900 XT, off)
         int* rtop = W.route_d;
         float* rw = (float*) (W.route_d + c.K);
@@ -2807,6 +2808,12 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         static const int exp_mma = getenv("IK2_EXPERT_MMA") ? atoi(getenv("IK2_EXPERT_MMA")) : 1;
 #endif
         const bool exp_tc = exp_mma && !fast_gate && !fast_down && k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, c.F);
+        static const bool pipe_route_env = getenv("IK2_PIPE_ROUTE") && atoi(getenv("IK2_PIPE_ROUTE"));   // (opt-in: 103 vs 104-112, no gain)
+        const bool pipe_route = pipe_route_env && g_pipe_cnt && (g_pipe & 1) && fast_gate && !q8_gate && !fast_down &&
+            Ly.ty[2] == k::kNVFP4 && c.F % 64 == 0 && c.E == 128 && C % 768 == 0 && !exp_tc && !tier_active && !g_skip && !g_dup;
+        k::PipeRoute proute{Ly.router16, W.xq, W.rlog, Ly.probs_b, c.E, c.route_scale, Ly.tab_blob, Ly.tab_sc[0],
+                            Ly.tab_sc[1], Ly.tab_sc[2], rtop, rw, W.blob, W.tok, W.inv, W.sg, W.su, W.wt};
+        if (!pipe_route)
         for (int dup_i = 0; dup_i < ((g_skip & 16) ? 0 : (g_dup & 16) ? 2 : 1); ++dup_i) {
         if (fuse_router && c.E == 128 && !fast_gate && !exp_tc) {   // (AMD port: the router's product in the routing)
             k::router_route(Ly.router16, C, W.xq, W.rlog, Ly.probs_b, c.E, c.K, c.route_scale, Ly.tab_blob,
@@ -2855,7 +2862,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
             else if (g_pipe_cnt && (g_pipe & 1) && fast_gate && !q8_gate && !fast_down && Ly.ty[2] == k::kNVFP4 && c.F % 64 == 0) {
                 k::experts_pipe(W.blob, Ly.eb[0], Ly.eb[0] + Ly.eb[1], C, c.F, c.K, W.h16, W.y32, W.sg, W.su, c.gate_cap,
                                 c.up_cap, W.gu32, g_pipe_cnt, g_s, (g_pipe & 2) ? W.inv : nullptr, W.wt, Ly.h_mlp, Ly.sc_mlp, W.r,
-                                (g_pipe & 2) ? W.h : nullptr);
+                                (g_pipe & 2) ? W.h : nullptr, pipe_route ? &proute : nullptr);
                 pipe_combined = (g_pipe & 2) != 0;
             }
 #endif
@@ -4866,6 +4873,11 @@ int main(int argc, char** argv) {
     g_block = !(getenv("IK2_BLOCK") && !std::atoi(getenv("IK2_BLOCK")));
     g_attn_mma = c.D == 128 && c.H / c.KV <= 8 ? (getenv("IK2_ATTN_MMA") ? std::atoi(getenv("IK2_ATTN_MMA")) : 1) : 0;
     g_mma_split = k::attn_decode_mma_blocks(c.KV);
+    if (getenv("IK2_ATTN_SPLITS")) {   // (timing: the full-context layers' key splits a K / V head; x<n> multiplies)
+        const std::string v = getenv("IK2_ATTN_SPLITS");
+        g_mma_split = v[0] == 'x' ? g_mma_split * std::atoi(v.c_str() + 1) : std::atoi(v.c_str());
+    }
+    if (getenv("IK2_ATTN_SPLITS_SHOW")) std::fprintf(stderr, "attention: %d key splits a K / V head\n", g_mma_split);
     if (n_gpu == 1 && getenv("IK2_KV_MANAGED") && atoi(getenv("IK2_KV_MANAGED"))) {
         int concurrent = 0;
         CU(cudaDeviceGetAttribute(&concurrent, cudaDevAttrConcurrentManagedAccess, 0));
