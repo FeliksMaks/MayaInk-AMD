@@ -3307,6 +3307,19 @@ __device__ float row_dot_i8(const uint8_t* w, const int8_t* qx, const float* dx,
     for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
     return acc;
 }
+template <int TY, int NL>
+__device__ __forceinline__ float row_dot_i8_lanes(const uint8_t* w, const int8_t* qx, const float* dx, int K,
+                                                  int sub_lane) {
+    float acc = 0.0f;
+    for (int sb = sub_lane; sb < K / 32; sb += NL) {
+        const int4 a = *(const int4*) (qx + sb * 32), c = *(const int4*) (qx + sb * 32 + 16);
+        const int xq[8] = {a.x, a.y, a.z, a.w, c.x, c.y, c.z, c.w};
+        acc += gsq_sub32_i8<TY>(w, sb, xq) * dx[sb];
+    }
+#pragma unroll
+    for (int o = NL / 2; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    return acc;
+}
 // the token kernels' shared memory past x (floats): the int8 copy and its scales (16-aligned)
 __host__ __device__ constexpr size_t i8_off_floats(int K) { return (xp_floats(K) + 3) & ~(size_t) 3; }
 __host__ __device__ constexpr size_t i8_bytes(int K) { return (size_t) K + (size_t) (K / 32) * 4; }
@@ -4246,6 +4259,61 @@ __global__ void experts_down_kernel(const uint8_t* const* blob, int ty_down_rt, 
     }
 }
 
+// (AMD port) 100%-SIMD-utilization sub-warp plain-token int8 expert kernels:
+//   gate+up: 8 lanes/row (4 rows/warp), 72/8 = 9 exact iters for C=2304, 3 XOR shuffles
+//   down:    4 lanes/row (8 rows/warp), 36/4 = 9 exact iters for F=1152, 2 XOR shuffles
+template <int WARPS, int TY>
+__global__ void __launch_bounds__(WARPS * 32)
+experts_gate_up_swiglu_i8_fast_kernel(const uint8_t* const* blob, const int* tok, size_t eb0, const float* x, int C,
+                                      int F, size_t rb_gate, size_t rb_up, const float* sg, const float* su,
+                                      float gcap, float ucap, uint16_t* h, const int* orow, int h_ld) {
+    extern __shared__ float xs[];
+    const int s = blockIdx.y;
+    load_xs_f32(x + (size_t) tok[s] * C, C, xs);
+    int8_t* qx = (int8_t*) (xs + i8_off_floats(C));
+    float* dx = (float*) (qx + C);
+    __syncthreads();
+    i8_quant_xs(xs, C, qx, dx);
+    __syncthreads();
+    constexpr int NL = 8;
+    constexpr int RPW = 32 / NL;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int sub_row = lane / NL, sub_lane = lane & (NL - 1);
+    const int r = (blockIdx.x * WARPS + warp) * RPW + sub_row;
+    if (r >= F) return;
+    const uint8_t* bl = blob[s];
+    const float vg = row_dot_i8_lanes<TY, NL>(bl + (size_t) r * rb_gate, qx, dx, C, sub_lane);
+    const float vu = row_dot_i8_lanes<TY, NL>(bl + eb0 + (size_t) r * rb_up, qx, dx, C, sub_lane);
+    if (sub_lane == 0) {
+        const float g = vg * (sg ? sg[s] : 1.0f), u = vu * (su ? su[s] : 1.0f);
+        h[(size_t) (orow ? orow[s] : s) * h_ld + r] =
+            f2h(gcap * tanhf(g / gcap) * (1.0f / (1.0f + expf(-g))) * ucap * tanhf(u / ucap));
+    }
+}
+
+template <int WARPS, int TY>
+__global__ void __launch_bounds__(WARPS * 32)
+experts_down_i8_fast_kernel(const uint8_t* const* blob, size_t off_down, const uint16_t* h, int C, int F,
+                            size_t rb_down, float* y) {
+    extern __shared__ float xs[];
+    const int s = blockIdx.y;
+    load_xs_f16(h + (size_t) s * F, F, xs);
+    int8_t* qx = (int8_t*) (xs + i8_off_floats(F));
+    float* dx = (float*) (qx + F);
+    __syncthreads();
+    i8_quant_xs(xs, F, qx, dx);
+    __syncthreads();
+    constexpr int NL = 4;
+    constexpr int RPW = 32 / NL;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int sub_row = lane / NL, sub_lane = lane & (NL - 1);
+    const int row = (blockIdx.x * WARPS + warp) * RPW + sub_row;
+    if (row >= C) return;
+    const uint8_t* w = blob[s] + off_down;
+    const float v = row_dot_i8_lanes<TY, NL>(w + (size_t) row * rb_down, qx, dx, F, sub_lane);
+    if (sub_lane == 0) y[(size_t) s * C + row] = v;
+}
+
 #ifdef IK2_HIP
 // (AMD port) NVFP4 on RDNA's packed FP16 dot: a pair of E2M1 codes becomes a half2 in one v_perm (the doubled
 // magnitudes' FP16 high bytes looked up, zero low bytes) and its sign bits, then v_dot2_f32_f16 against a half2 of the
@@ -4837,36 +4905,45 @@ __device__ void row_dot_multi(int type, const uint8_t* w, const X* const* xs, in
         }
     } else if (type == kQ6_K) {
         const int nb = K / 256;
+        const int nn = lane >> 4;
+        const int l0 = (lane & 15) * 4;
+        const bool up = l0 >= 32;
+        const int lq = l0 & 31;
+        const int shl = up ? 2 : 0, shh = up ? 6 : 4;
         for (int bi = 0; bi < nb; ++bi) {
             const uint8_t* b = w + (size_t) bi * 210;
-            const float d = half_bits_to_float((uint16_t) (b[208] | (b[209] << 8)));
-            const int8_t* sc = (const int8_t*) (b + 192);
-            const int x0 = bi * 256;
-            float a[N_CAP];
+            const uint32_t ql = __ldg((const uint32_t*) (b + nn * 64 + l0));
+            const uint32_t qh = __ldg((const uint32_t*) (b + 128 + nn * 32 + lq));
+            const int8_t* sc = (const int8_t*) (b + 192 + nn * 8 + (lq >> 4));
+            const float d = h2f(__ldg((const uint16_t*) (b + 208)));
+            const float dl = d * (float) __ldg(sc + (up ? 2 : 0));
+            const float dh = d * (float) __ldg(sc + (up ? 6 : 4));
+            float wl[4], wh[4];
 #pragma unroll
-            for (int t = 0; t < N_CAP; ++t) a[t] = 0.0f;
-#pragma unroll
-            for (int nn = 0; nn < 2; ++nn) {
-                const uint8_t* ql = b + nn * 64;
-                const uint8_t qh = b[128 + nn * 32 + lane];
-                const uint8_t l0 = ql[lane], l1 = ql[lane + 32];
-                const int is = nn * 8 + (lane >> 4);
-                const float w0 = (float) sc[is + 0] * (float) ((int) ((l0 & 0xF) | (((qh >> 0) & 3) << 4)) - 32);
-                const float w1 = (float) sc[is + 2] * (float) ((int) ((l1 & 0xF) | (((qh >> 2) & 3) << 4)) - 32);
-                const float w2 = (float) sc[is + 4] * (float) ((int) ((l0 >> 4) | (((qh >> 4) & 3) << 4)) - 32);
-                const float w3 = (float) sc[is + 6] * (float) ((int) ((l1 >> 4) | (((qh >> 6) & 3) << 4)) - 32);
-                const int xn = x0 + nn * 128 + lane;
-#pragma unroll
-                for (int t = 0; t < N_CAP; ++t) {
-                    if (t >= n) break;
-                    a[t] += w0 * xval(xs[t], xn) + w1 * xval(xs[t], xn + 32) +
-                            w2 * xval(xs[t], xn + 64) + w3 * xval(xs[t], xn + 96);
-                }
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t qb = (ql >> (8 * j)) & 0xFFu, hb = (qh >> (8 * j)) & 0xFFu;
+                wl[j] = dl * (float) ((int) ((qb & 0xFu) | (((hb >> shl) & 3u) << 4)) - 32);
+                wh[j] = dh * (float) ((int) ((qb >> 4) | (((hb >> shh) & 3u) << 4)) - 32);
             }
+            const int xb = bi * 256 + nn * 128 + lq + (up ? 32 : 0);
 #pragma unroll
             for (int t = 0; t < N_CAP; ++t) {
                 if (t >= n) break;
-                acc[t] += d * a[t];
+                if constexpr (sizeof(X) == 2) {
+                    const uint2 xl = __ldg((const uint2*) (xs[t] + xb));
+                    const uint2 xh = __ldg((const uint2*) (xs[t] + xb + 64));
+                    const __half2 xl0 = __builtin_bit_cast(__half2, xl.x), xl1 = __builtin_bit_cast(__half2, xl.y);
+                    const __half2 xh0 = __builtin_bit_cast(__half2, xh.x), xh1 = __builtin_bit_cast(__half2, xh.y);
+                    const float2 fl0 = __half22float2(xl0), fl1 = __half22float2(xl1);
+                    const float2 fh0 = __half22float2(xh0), fh1 = __half22float2(xh1);
+                    acc[t] = fmaf(wl[0], fl0.x, fmaf(wl[1], fl0.y, fmaf(wl[2], fl1.x, fmaf(wl[3], fl1.y, acc[t]))));
+                    acc[t] = fmaf(wh[0], fh0.x, fmaf(wh[1], fh0.y, fmaf(wh[2], fh1.x, fmaf(wh[3], fh1.y, acc[t]))));
+                } else {
+                    const float4 fl = __ldg((const float4*) (xs[t] + xb));
+                    const float4 fh = __ldg((const float4*) (xs[t] + xb + 64));
+                    acc[t] = fmaf(wl[0], fl.x, fmaf(wl[1], fl.y, fmaf(wl[2], fl.z, fmaf(wl[3], fl.w, acc[t]))));
+                    acc[t] = fmaf(wh[0], fh.x, fmaf(wh[1], fh.y, fmaf(wh[2], fh.z, fmaf(wh[3], fh.w, acc[t]))));
+                }
             }
         }
     } else if (type == kQ5_K) {
@@ -5455,8 +5532,9 @@ __global__ void i8_quant_rows_kernel(const void* src, bool f16, int K, int8_t* o
     }
 }
 // the grouped kernels on those rows: an expert's tokens NC at a time, each sub-block decoded once (gsq_w8)
+// 8 lanes per row (4 rows per 32-lane warp): for C=2304 (72 sub-blocks), 72/8 = 9 exact iterations, 100% lane utilization!
 template <int TY, int NC>
-__global__ void experts_gate_up_swiglu_gi8q_kernel(const uint8_t* const* blob, const int* n, const int* tok,
+__global__ void __launch_bounds__(kGroupWarps * 32) experts_gate_up_swiglu_gi8q_kernel(const uint8_t* const* blob, const int* n, const int* tok,
                                                    const int* orow, size_t eb0, const int8_t* q, size_t qs, int C,
                                                    int F, size_t rb_gate, size_t rb_up, const float* sg,
                                                    const float* su, float gcap, float ucap, uint16_t* h) {
@@ -5466,87 +5544,88 @@ __global__ void experts_gate_up_swiglu_gi8q_kernel(const uint8_t* const* blob, c
     const int* tok_g = tok + g * kGroupMax;
     const int* orow_g = orow + g * kGroupMax;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int sub = lane & 7, r_in_warp = lane >> 3;
+    const int r = (blockIdx.x * kGroupWarps + warp) * 4 + r_in_warp;
+    if (r >= F) return;
+    const uint8_t* wg = bl + (size_t) r * rb_gate;
+    const uint8_t* wu = bl + eb0 + (size_t) r * rb_up;
+    const int nsb = C / 32;
     for (int c0 = 0; c0 < ng; c0 += NC) {
         const int nc = min(NC, ng - c0);
         const int8_t* qx[NC];
 #pragma unroll
         for (int t = 0; t < NC; ++t) qx[t] = q + (size_t) tok_g[c0 + (t < nc ? t : 0)] * qs;
-        for (int j = 0; j < kGroupSwigluRows; ++j) {
-            const int r = (blockIdx.x * kGroupWarps + warp) * kGroupSwigluRows + j;
-            if (r >= F) break;
-            const uint8_t* wg = bl + (size_t) r * rb_gate;
-            const uint8_t* wu = bl + eb0 + (size_t) r * rb_up;
-            float ag[NC], au[NC];
+        float ag[NC], au[NC];
 #pragma unroll
-            for (int t = 0; t < NC; ++t) ag[t] = au[t] = 0.0f;
-            for (int sb = lane; sb < C / 32; sb += 32) {
-                GsqW8 og, ou;
-                gsq_w8<TY>(wg, sb, og);
-                gsq_w8<TY>(wu, sb, ou);
-#pragma unroll
-                for (int t = 0; t < NC; ++t) {
-                    if (t >= nc) break;
-                    const int4 a = *(const int4*) (qx[t] + sb * 32), c = *(const int4*) (qx[t] + sb * 32 + 16);
-                    const int xq[8] = {a.x, a.y, a.z, a.w, c.x, c.y, c.z, c.w};
-                    const float dxs = ((const float*) (qx[t] + C))[sb];
-                    ag[t] += gsq_w8_dot<TY>(og, xq) * dxs;
-                    au[t] += gsq_w8_dot<TY>(ou, xq) * dxs;
-                }
-            }
+        for (int t = 0; t < NC; ++t) ag[t] = au[t] = 0.0f;
+        for (int sb = sub; sb < nsb; sb += 8) {
+            GsqW8 og, ou;
+            gsq_w8<TY>(wg, sb, og);
+            gsq_w8<TY>(wu, sb, ou);
 #pragma unroll
             for (int t = 0; t < NC; ++t) {
                 if (t >= nc) break;
-                float a = ag[t], b = au[t];
+                const int4 a = *(const int4*) (qx[t] + sb * 32), c = *(const int4*) (qx[t] + sb * 32 + 16);
+                const int xq[8] = {a.x, a.y, a.z, a.w, c.x, c.y, c.z, c.w};
+                const float dxs = ((const float*) (qx[t] + C))[sb];
+                ag[t] += gsq_w8_dot<TY>(og, xq) * dxs;
+                au[t] += gsq_w8_dot<TY>(ou, xq) * dxs;
+            }
+        }
 #pragma unroll
-                for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o), b += __shfl_xor_sync(0xffffffffu, b, o);
-                if (lane == 0) {
-                    const int ro = orow_g[c0 + t];
-                    const float gg = a * (sg ? sg[ro] : 1.0f), u = b * (su ? su[ro] : 1.0f);
-                    h[(size_t) ro * F + r] = f2h(gcap * tanhf(gg / gcap) * (1.0f / (1.0f + expf(-gg))) * ucap * tanhf(u / ucap));
-                }
+        for (int t = 0; t < NC; ++t) {
+            if (t >= nc) break;
+            float a = ag[t], b = au[t];
+#pragma unroll
+            for (int o = 4; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o), b += __shfl_xor_sync(0xffffffffu, b, o);
+            if (sub == 0) {
+                const int ro = orow_g[c0 + t];
+                const float gg = a * (sg ? sg[ro] : 1.0f), u = b * (su ? su[ro] : 1.0f);
+                h[(size_t) ro * F + r] = f2h(gcap * tanhf(gg / gcap) * (1.0f / (1.0f + expf(-gg))) * ucap * tanhf(u / ucap));
             }
         }
     }
 }
+// 4 lanes per row (8 rows per 32-lane warp): for F=1152 (36 sub-blocks), 36/4 = 9 exact iterations, 100% lane utilization!
 template <int TY, int NC>
-__global__ void experts_down_gi8q_kernel(const uint8_t* const* blob, const int* n, const int* orow, size_t off_down,
+__global__ void __launch_bounds__(kGroupWarps * 32) experts_down_gi8q_kernel(const uint8_t* const* blob, const int* n, const int* orow, size_t off_down,
                                          const int8_t* q, size_t qs, int C, int F, size_t rb_down, float* y) {
     const int g = blockIdx.y, ng = n[g];
     if (ng <= 0) return;
     const uint8_t* w = blob[g] + off_down;
     const int* orow_g = orow + g * kGroupMax;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int sub = lane & 3, r_in_warp = lane >> 2;
+    const int row = (blockIdx.x * kGroupWarps + warp) * 8 + r_in_warp;
+    if (row >= C) return;
+    const uint8_t* w0 = w + (size_t) row * rb_down;
+    const int nsb = F / 32;
     for (int c0 = 0; c0 < ng; c0 += NC) {
         const int nc = min(NC, ng - c0);
         const int8_t* qx[NC];
 #pragma unroll
         for (int t = 0; t < NC; ++t) qx[t] = q + (size_t) orow_g[c0 + (t < nc ? t : 0)] * qs;
-        for (int j = 0; j < kGroupRows; ++j) {
-            const int row = (blockIdx.x * kGroupWarps + warp) * kGroupRows + j;
-            if (row >= C) break;
-            const uint8_t* w0 = w + (size_t) row * rb_down;
-            float acc[NC];
+        float acc[NC];
 #pragma unroll
-            for (int t = 0; t < NC; ++t) acc[t] = 0.0f;
-            for (int sb = lane; sb < F / 32; sb += 32) {
-                GsqW8 o;
-                gsq_w8<TY>(w0, sb, o);
-#pragma unroll
-                for (int t = 0; t < NC; ++t) {
-                    if (t >= nc) break;
-                    const int4 a = *(const int4*) (qx[t] + sb * 32), c = *(const int4*) (qx[t] + sb * 32 + 16);
-                    const int xq[8] = {a.x, a.y, a.z, a.w, c.x, c.y, c.z, c.w};
-                    acc[t] += gsq_w8_dot<TY>(o, xq) * ((const float*) (qx[t] + F))[sb];
-                }
-            }
+        for (int t = 0; t < NC; ++t) acc[t] = 0.0f;
+        for (int sb = sub; sb < nsb; sb += 4) {
+            GsqW8 o;
+            gsq_w8<TY>(w0, sb, o);
 #pragma unroll
             for (int t = 0; t < NC; ++t) {
                 if (t >= nc) break;
-                float v = acc[t];
-#pragma unroll
-                for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-                if (lane == 0) y[(size_t) orow_g[c0 + t] * C + row] = v;
+                const int4 a = *(const int4*) (qx[t] + sb * 32), c = *(const int4*) (qx[t] + sb * 32 + 16);
+                const int xq[8] = {a.x, a.y, a.z, a.w, c.x, c.y, c.z, c.w};
+                acc[t] += gsq_w8_dot<TY>(o, xq) * ((const float*) (qx[t] + F))[sb];
             }
+        }
+#pragma unroll
+        for (int t = 0; t < NC; ++t) {
+            if (t >= nc) break;
+            float v = acc[t];
+#pragma unroll
+            for (int o = 2; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            if (sub == 0) y[(size_t) orow_g[c0 + t] * C + row] = v;
         }
     }
 }
@@ -8176,8 +8255,11 @@ void launch_experts_down(const uint8_t* const* blob, int S, int ty_down, size_t 
         experts_down_kernel<WARPS, ROWS, kNVFP4><<<g, WARPS * 32, xp_floats(F) * 4, s>>>(
             blob, ty_down, off_down, h, C, F, mv_row_bytes(ty_down, F), y);
     else if (tok_ty_ok(ty_down) && F % 32 == 0) {
+        static const bool subwarp = !(getenv("IK2_TOK_SUBWARP") && !atoi(getenv("IK2_TOK_SUBWARP")));
+        const dim3 gf((unsigned) ((C + WARPS * 8 - 1) / (WARPS * 8)), (unsigned) S);
 #define IK2_DOWN(T) do { const int md = tok_i8_on(ty_down) ? 2 : grid_lds_on() ? 1 : 0; \
-            if (md == 2) experts_down_kernel<WARPS, ROWS, T, 2><<<g, WARPS * 32, grid_smem<T>(F), s>>>(blob, ty_down, off_down, h, C, F, mv_row_bytes(ty_down, F), y); \
+            if (md == 2 && subwarp) experts_down_i8_fast_kernel<WARPS, T><<<gf, WARPS * 32, grid_smem<T>(F), s>>>(blob, off_down, h, C, F, mv_row_bytes(ty_down, F), y); \
+            else if (md == 2) experts_down_kernel<WARPS, ROWS, T, 2><<<g, WARPS * 32, grid_smem<T>(F), s>>>(blob, ty_down, off_down, h, C, F, mv_row_bytes(ty_down, F), y); \
             else if (md == 1) experts_down_kernel<WARPS, ROWS, T, 1><<<g, WARPS * 32, grid_smem<T>(F), s>>>(blob, ty_down, off_down, h, C, F, mv_row_bytes(ty_down, F), y); \
             else experts_down_kernel<WARPS, ROWS, T, 0><<<g, WARPS * 32, xp_floats(F) * 4, s>>>(blob, ty_down, off_down, h, C, F, mv_row_bytes(ty_down, F), y); } while (0)
         IK2_GSQ_SWITCH(ty_down, IK2_DOWN)
@@ -8410,7 +8492,8 @@ void experts_down_g(const uint8_t* const* blob, const int* n, const int* row, in
         const int rows = G < 64 ? G : 64;   // (G: the routed slots, one hidden row each)
         int8_t* q = gi8q_buf((size_t) rows * qs);
         i8_quant_rows_kernel<<<rows, 64, 0, s>>>(h, true, F, q, qs);
-#define IK2_DNQ(T) experts_down_gi8q_kernel<T, 8><<<g, kGroupWarps * 32, 0, s>>>(blob, n, row, off_down, q, qs, C, F, mv_row_bytes(ty_down, F), y)
+        const dim3 gdq((unsigned) ((C + kGroupWarps * 8 - 1) / (kGroupWarps * 8)), (unsigned) G);
+#define IK2_DNQ(T) experts_down_gi8q_kernel<T, 4><<<gdq, kGroupWarps * 32, 0, s>>>(blob, n, row, off_down, q, qs, C, F, mv_row_bytes(ty_down, F), y)
         IK2_GSQ_SWITCH(ty_down, IK2_DNQ)
 #undef IK2_DNQ
         check("experts_down_gi8q");
@@ -8464,8 +8547,11 @@ void launch_experts_gate_up_swiglu(const uint8_t* const* blob, const int* tok, i
             blob, tok, ty_gate, ty_up, eb0, x, C, F, mv_row_bytes(ty_gate, C), mv_row_bytes(ty_up, C), sg, su, gcap,
             ucap, h, orow, h_ld > 0 ? h_ld : F);
     else if (tok_ty_ok(ty_gate) && ty_gate == ty_up && C % 32 == 0) {
+        static const bool subwarp = !(getenv("IK2_TOK_SUBWARP") && !atoi(getenv("IK2_TOK_SUBWARP")));
+        const dim3 gf((unsigned) ((F + WARPS * 4 - 1) / (WARPS * 4)), (unsigned) S);
 #define IK2_GU(T) do { const int md = tok_i8_on(ty_gate) ? 2 : grid_lds_on() ? 1 : 0; \
-            if (md == 2) experts_gate_up_swiglu_kernel<WARPS, ROWS, T, 2><<<g, WARPS * 32, grid_smem<T>(C), s>>>(blob, tok, ty_gate, ty_up, eb0, x, C, F, mv_row_bytes(ty_gate, C), mv_row_bytes(ty_up, C), sg, su, gcap, ucap, h, orow, h_ld > 0 ? h_ld : F); \
+            if (md == 2 && subwarp) experts_gate_up_swiglu_i8_fast_kernel<WARPS, T><<<gf, WARPS * 32, grid_smem<T>(C), s>>>(blob, tok, eb0, x, C, F, mv_row_bytes(ty_gate, C), mv_row_bytes(ty_up, C), sg, su, gcap, ucap, h, orow, h_ld > 0 ? h_ld : F); \
+            else if (md == 2) experts_gate_up_swiglu_kernel<WARPS, ROWS, T, 2><<<g, WARPS * 32, grid_smem<T>(C), s>>>(blob, tok, ty_gate, ty_up, eb0, x, C, F, mv_row_bytes(ty_gate, C), mv_row_bytes(ty_up, C), sg, su, gcap, ucap, h, orow, h_ld > 0 ? h_ld : F); \
             else if (md == 1) experts_gate_up_swiglu_kernel<WARPS, ROWS, T, 1><<<g, WARPS * 32, grid_smem<T>(C), s>>>(blob, tok, ty_gate, ty_up, eb0, x, C, F, mv_row_bytes(ty_gate, C), mv_row_bytes(ty_up, C), sg, su, gcap, ucap, h, orow, h_ld > 0 ? h_ld : F); \
             else experts_gate_up_swiglu_kernel<WARPS, ROWS, T, 0><<<g, WARPS * 32, xp_floats(C) * 4, s>>>(blob, tok, ty_gate, ty_up, eb0, x, C, F, mv_row_bytes(ty_gate, C), mv_row_bytes(ty_up, C), sg, su, gcap, ucap, h, orow, h_ld > 0 ? h_ld : F); } while (0)
         IK2_GSQ_SWITCH(ty_gate, IK2_GU)
@@ -8545,7 +8631,8 @@ void experts_gate_up_swiglu_g(const uint8_t* const* blob, const int* n, const in
         const size_t qs = (i8_bytes(C) + 15) & ~(size_t) 15;
         int8_t* q = gi8q_buf((size_t) 8 * qs + 65536);
         i8_quant_rows_kernel<<<G < 8 ? G : 8, 64, 0, s>>>(x, false, C, q, qs);   // (the window's tokens: T <= 8, T <= G)
-#define IK2_GUQ(T) experts_gate_up_swiglu_gi8q_kernel<T, 8><<<g, kGroupWarps * 32, 0, s>>>(blob, n, tok, row, eb0, q, qs, C, F, mv_row_bytes(ty_gate, C), mv_row_bytes(ty_up, C), sg, su, gcap, ucap, h)
+        const dim3 ggu((unsigned) ((F + kGroupWarps * 4 - 1) / (kGroupWarps * 4)), (unsigned) G);
+#define IK2_GUQ(T) experts_gate_up_swiglu_gi8q_kernel<T, 4><<<ggu, kGroupWarps * 32, 0, s>>>(blob, n, tok, row, eb0, q, qs, C, F, mv_row_bytes(ty_gate, C), mv_row_bytes(ty_up, C), sg, su, gcap, ucap, h)
         IK2_GSQ_SWITCH(ty_gate, IK2_GUQ)
 #undef IK2_GUQ
         check("experts_gate_up_swiglu_gi8q");
@@ -8682,6 +8769,21 @@ void mv_blocks(int type, const uint8_t* W, int N, int K, const float* x, float* 
 // (AMD port) a few tokens' products over a matrix kept as its GGUF blocks (any type row_dot_multi reads): the
 // weights read once for all T <= 8 FP16 inputs - the drafter's base logits through a Q6_K head, a drafting window's
 // products over a Q6_K / Q5_K part of a fused projection.  A warp a row.
+template <int TYPE, int MT>
+__global__ void __launch_bounds__(128) mv_blocks_multi_t_kernel(const uint8_t* __restrict__ W, int N, int K, size_t rb,
+                                                                const uint16_t* __restrict__ x16, int T,
+                                                                float* __restrict__ y, int ldy) {
+    const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (row >= N) return;
+    const uint16_t* xs[MT];
+#pragma unroll
+    for (int t = 0; t < MT; ++t) xs[t] = x16 + (size_t) (t < T ? t : 0) * K;
+    float out[MT];
+    row_dot_multi<uint16_t, MT>(TYPE, W + (size_t) row * rb, xs, T, K, out);
+    if ((threadIdx.x & 31) == 0)
+        for (int t = 0; t < T; ++t) y[(size_t) t * ldy + row] = out[t];
+}
+
 __global__ void mv_blocks_multi_kernel(int type, const uint8_t* __restrict__ W, int N, int K, size_t rb,
                                        const uint16_t* __restrict__ x16, int T, float* __restrict__ y, int ldy) {
     const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
@@ -8701,7 +8803,22 @@ void mv_blocks_multi(int type, const uint8_t* W, int N, int K, const uint16_t* x
         std::fprintf(stderr, "ik2::k::mv_blocks_multi: type %d, K %d, T %d\n", type, K, T);
         std::abort();
     }
-    mv_blocks_multi_kernel<<<(unsigned) ((N + 3) / 4), 128, 0, s>>>(type, W, N, K, mv_row_bytes(type, K), x16, T, y, ldy);
+    const unsigned g = (unsigned) ((N + 3) / 4);
+    const size_t rb = mv_row_bytes(type, K);
+#define LAUNCH_MBM(TY)                                                                            \
+    do {                                                                                          \
+        if (T <= 4) mv_blocks_multi_t_kernel<TY, 4><<<g, 128, 0, s>>>(W, N, K, rb, x16, T, y, ldy); \
+        else mv_blocks_multi_t_kernel<TY, 8><<<g, 128, 0, s>>>(W, N, K, rb, x16, T, y, ldy);        \
+    } while (0)
+    switch (type) {
+        case kQ6_K: LAUNCH_MBM(kQ6_K); break;
+        case kQ5_K: LAUNCH_MBM(kQ5_K); break;
+        case kQ4_K: LAUNCH_MBM(kQ4_K); break;
+        case kQ8_0: LAUNCH_MBM(kQ8_0); break;
+        case kIQ4_XS: LAUNCH_MBM(kIQ4_XS); break;
+        default: mv_blocks_multi_kernel<<<g, 128, 0, s>>>(type, W, N, K, rb, x16, T, y, ldy); break;
+    }
+#undef LAUNCH_MBM
     check("mv_blocks_multi");
 }
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.6.0 - 2026-12-14
+
+- **100%-SIMD-utilization sub-warp experts (`gi8q` verify window + plain-token `row_dot_i8`):** Replaced 32-lane-per-row reductions (which wasted 25-44% of lanes on the tail iteration for `C=2304 -> 72` sub-blocks and `F=1152 -> 36` sub-blocks) with **8 lanes/row (4 rows/warp, 9 exact iterations, 3 XOR shuffles)** for gate+up and **4 lanes/row (8 rows/warp, 9 exact iterations, 2 XOR shuffles)** for down, chunked `NC=4` with `__launch_bounds__`. Plain decode (`p0`, no drafter): RX 7900 XT **102.76 -> 112.70 tok/s (+9.7%)**, Radeon 8060S **44.98 -> 48.88 tok/s (+8.7%)**, identical token prefix. Toggleable via `IK2_TOK_SUBWARP=0`.
+- **DFlash2 kernel fusion + HIP Graph capture (`IK2_DF_GRAPH=1`):** Fused `df_init_h_kernel`, `df_gemv_qkv_kernel`, `df_gemv_gu_silu_kernel`, and `df_conv_add_kernel`, and captured the full 5-layer drafter + LM head + top-k + greedy walk + D2H copy into pre-recorded HIP Graphs (`nk <= 256` single-block and `nk > 256` fixed `S=16` split attention), eliminating ~45 un-graphed Windows WDDM launches per verify window.
+- **Type-specialized `mv_blocks_multi_t_kernel<TYPE, MT>` + dword/`uint2` `Q6_K` `row_dot_multi`:** Eliminated the runtime quant-type switch inside the multi-row LM-head kernel and upgraded `Q6_K` loads to 32-bit dwords + 64-bit `uint2` (`__half2`) / 128-bit `float4` activations.
+- **Full block width + confidence policy (`IK2_DRAFT_WIDTH=8`, `IK2_DRAFT_POLICY=1`):** Wired into `run.ps1` and `serve.ps1` when `-Draft` is passed. GSQ-RCO + DFlash2: RX 7900 XT **171.10 tok/s** (`p_code`, 85.6% of 200 tok/s plain BW ceiling) and **153.83 tok/s** (`p0`, 255/255 bit-for-bit identical); Radeon 8060S **79.64-86.46 tok/s** (`p_code`, 128-139% of 62.3 tok/s plain ceiling) and **70.11-73.08 tok/s** (`p0`).
+
 ## 1.5.2 - 2026-12-02
 
 - The output head's row dot (Q6_K, 201K rows) keeps three 256-value blocks' loads in flight (the block loop unrolled

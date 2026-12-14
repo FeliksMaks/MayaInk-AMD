@@ -45,6 +45,7 @@ before it in the same alternating runs (the RX 7900 XT moves by a few percent fr
 | 1.5.0 | 110.1 | 48.0 | plain ~100; with the DFlash2 drafter: code 114-127, prose 123-127 | plain ~43; with the drafter: code 60-62, prose 56-57 |
 | 1.5.1 | 112.3 (+2.0%) | 49.0 (+2.1%) | unchanged | unchanged |
 | 1.5.2 | 112.7 -> 113.2 (+0.5%) | unchanged | plain 100.4 -> 101.3; with the drafter: code 136-140, prose 129-131 | unchanged within run-to-run noise |
+| **1.6.0** | — | — | **plain 112.7 (+9.7%); with DFlash2: code 171.1, prose/p0 153.8** | **plain 48.9 (+8.7%); with DFlash2: code 79.6-86.5, prose/p0 70.1-73.1** |
 
 GSQ-RCO IQ3_S is the smaller file (11.4 GB against 15.7 GB). With the drafter its output is the same as plain greedy
 decoding in every measured run; with the UD file the drafter is about break-even, so leave it off there.
@@ -64,6 +65,7 @@ reference before it was published.
 | 1.5.0 | Speculative decoding with the DFlash2 drafter (GSQ-RCO file) | GSQ RX 7900 XT code ~100 -> 114-127 tok/s, 8060S ~43 -> 60-62 |
 | 1.5.1 | UD file: faster Q5_K / Q4_K / Q5_0 expert rows (layers 20-23) | UD decode RX 7900 XT 110.1 -> 112.3 tok/s, 8060S 48.0 -> 49.0 |
 | 1.5.2 | Output head: three Q6_K blocks' loads in flight | RX 7900 XT +0.5-1% plain; with the drafter, code ~129 -> ~138 tok/s (two runs each) |
+| **1.6.0** | 8-lane/4-lane 100%-SIMD-util `gi8q` + plain `row_dot_i8` experts (`NC=4`, `__launch_bounds__`), dword + `uint2` `Q6_K` `row_dot_multi`, type-specialized `mv_blocks_multi`, fused DFlash2 QKV/Gate+Up+SiLU/Conv+Add + HIP Graph capture (`IK2_DF_GRAPH=1`), `IK2_DRAFT_WIDTH=8`, `IK2_DRAFT_POLICY=1` | GSQ RX 7900 XT: plain **102.8 -> 112.7 tok/s (+9.7%)**, DFlash2 code **171.1 tok/s** (85.6% of plain BW ceiling), `p0` **153.8 tok/s**; Radeon 8060S: plain **45.0 -> 48.9 tok/s (+8.7%)**, DFlash2 code **79.6-86.5 tok/s** (128-139% of plain ceiling) |
 
 For reference, the same UD file on strata-inkling 0.1.67 (RX 7900 XT): 2,030 tok/s prompt at 4K and 71 tok/s decode.
 
@@ -173,8 +175,14 @@ With the UD-IQ4_XS file drafting is about break-even (its experts are larger, so
 
 ## Run as a chat server
 
-The OpenAI and Anthropic compatible server is the Python server of the upstream repository. This repository does not
+The OpenAI-compatible server is the Python server of the upstream repository. This repository does not
 include it; `serve.ps1` runs it with the engine built here.
+
+### Recommended v1.6.0 Launch Settings (GSQ-RCO + DFlash2)
+- `IK2_GATE_BF16=1`, `IK2_GATE_TILE=64`, `IK2_GATE_FUSE=16`
+- `IK2_DRAFT_WIDTH=8`, `IK2_DRAFT_POLICY=1` (set automatically by `run.ps1` / `serve.ps1` when `-Draft` is passed)
+- `IK2_DF_GRAPH=1` (default on: pre-recorded HIP Graph for DFlash2 `df_propose`)
+- `IK2_TOK_SUBWARP=1` (default on: 8-lane/4-lane 100%-SIMD-util plain-token `row_dot_i8` experts)
 
 ```powershell
 git clone https://github.com/alesha-pro/maya-inkling-mini C:\src\maya-inkling-mini

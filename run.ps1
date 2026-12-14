@@ -14,6 +14,6 @@ $env:HIP_VISIBLE_DEVICES = "$idx"
 $env:IK2_GATE_BF16 = "1"; $env:IK2_GATE_TILE = "64"; $env:IK2_UNSUPPORTED = "1"
 # (the loop gates' products and mix in one pass; -NoGateFuse: version 1.2.0's exact output)
 if ($NoGateFuse) { Remove-Item Env:IK2_GATE_FUSE -ErrorAction SilentlyContinue } else { $env:IK2_GATE_FUSE = "16" }
-$extra = @(); if ($Draft) { $extra = @("--draft", $Draft) }   # (a DFlash2 or DSpark drafter: the same output, faster)
+$extra = @(); if ($Draft) { $env:IK2_DRAFT_WIDTH = "8"; $env:IK2_DRAFT_POLICY = "1"; $extra = @("--draft", $Draft) }   # (a DFlash2 or DSpark drafter: the same output, faster)
 $ErrorActionPreference = "Continue"   # (the engine reports on stderr)
 & $Exe --model $Model --ctx $Context --chunk $Chunk --tokens "@$Prompt" --gen $Tokens @extra

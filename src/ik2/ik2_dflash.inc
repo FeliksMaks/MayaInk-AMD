@@ -64,14 +64,16 @@ __global__ void df_rms_kernel(const float* x, const float* w, float eps, int n, 
     for (int i = threadIdx.x; i < n; i += blockDim.x) yr[i] = xr[i] * r * w[i];
 }
 // per head (blockIdx.x) of row blockIdx.y: rms over the head * w, then NeoX rope at pos0 + row
-__global__ void df_head_norm_rope_kernel(float* v, int n_heads, const float* w, float eps, int pos0, float theta_base) {
+__global__ void df_head_norm_rope_kernel(float* v, int n_heads, const float* w, float eps, int pos0, float theta_base,
+                                         const int* p_dev = nullptr) {
     __shared__ float red[32];
     const int h = blockIdx.x, row = blockIdx.y, j = threadIdx.x;
+    const int p0 = p_dev ? p_dev[0] : pos0;
     float* p = v + ((size_t) row * n_heads + h) * kDfHd;
     const float x0 = p[j], x1 = p[j + kDfHd / 2];
     const float r = rsqrtf(df_block_sum(x0 * x0 + x1 * x1, red) / (float) kDfHd + eps);
     const float a = x0 * r * w[j], b = x1 * r * w[j + kDfHd / 2];
-    const float th = (float) (pos0 + row) * powf(theta_base, -2.0f * (float) j / (float) kDfHd);
+    const float th = (float) (p0 + row) * powf(theta_base, -2.0f * (float) j / (float) kDfHd);
     float sn, cs;
     sincosf(th, &sn, &cs);
     p[j] = a * cs - b * sn;
@@ -87,6 +89,18 @@ __global__ void df_conv_kernel(const float* x, const float* c, int ldc, const fl
         for (int tap = 0; tap < taps && tap <= t; ++tap)
             acc += (ct[tap * ng + e / group] + bs[(size_t) tap * E + e]) * x[(size_t) (t - tap) * E + e];
         out[(size_t) t * E + e] = acc;
+    }
+}
+__global__ void df_conv_add_kernel(const float* x, const float* c, int ldc, const float* base, int side, int E, int taps,
+                                   int group, float* h) {
+    const int t = blockIdx.x, ng = E / group;
+    const float* ct = c + (size_t) t * ldc + (size_t) side * taps * ng;
+    const float* bs = base + (size_t) side * taps * E;
+    for (int e = threadIdx.x; e < E; e += blockDim.x) {
+        float acc = 0.0f;
+        for (int tap = 0; tap < taps && tap <= t; ++tap)
+            acc += (ct[tap * ng + e / group] + bs[(size_t) tap * E + e]) * x[(size_t) (t - tap) * E + e];
+        h[(size_t) t * E + e] += acc;
     }
 }
 __global__ void df_add_kernel(float* h, const float* a, int n) {
@@ -114,15 +128,16 @@ __global__ void df_kv_store_kernel(const float* K, const float* V, int kvd, int 
 // [max(0, P - window + 1), n_past) whose slot holds that position, and every row of the block (non-causal)
 __global__ void df_attn_kernel(const float* Q, const __half* Kr, const __half* Vr, const int* kv_pos, const float* Kb,
                                const float* Vb, int rows, int n_head, int n_kv, int n_past, int ring, int window,
-                               float scale, float* out) {
+                               float scale, float* out, const int* p_dev = nullptr) {
     extern __shared__ float sc[];
     __shared__ float qs[kDfHd];
     __shared__ float red[32];
     const int h = blockIdx.x, i = blockIdx.y, d = threadIdx.x, lane = d & 31, wid = d >> 5, nw = kDfHd / 32;
     const int kvh = h / (n_head / n_kv), kvd = n_kv * kDfHd;
-    const int P = n_past + i;
+    const int np = p_dev ? p_dev[0] : n_past;
+    const int P = np + i;
     const int lo = P - window + 1 > 0 ? P - window + 1 : 0;
-    const int nc = n_past > lo ? n_past - lo : 0, nk = nc + rows;
+    const int nc = np > lo ? np - lo : 0, nk = nc + rows;
     qs[d] = Q[((size_t) i * n_head + h) * kDfHd + d];
     __syncthreads();
     for (int k = wid; k < nk; k += nw) {
@@ -210,17 +225,20 @@ __global__ void __launch_bounds__(256) df_gemv_kernel(const uint16_t* __restrict
 // 2048-key window) in parallel instead of one block walking it
 __global__ void df_attn_split_kernel(const float* Q, const __half* Kr, const __half* Vr, const int* kv_pos,
                                      const float* Kb, const float* Vb, int rows, int n_head, int n_kv, int n_past,
-                                     int ring, int window, float scale, int per, float* part) {
+                                     int ring, int window, float scale, int per, float* part,
+                                     const int* p_dev = nullptr) {
     __shared__ float sc[256];
     __shared__ float qs[kDfHd];
     __shared__ float red[32];
     const int h = blockIdx.x, i = blockIdx.y, sp = blockIdx.z, S = gridDim.z;
     const int d = threadIdx.x, lane = d & 31, wid = d >> 5, nw = kDfHd / 32;
     const int kvh = h / (n_head / n_kv), kvd = n_kv * kDfHd;
-    const int P = n_past + i;
+    const int np = p_dev ? p_dev[0] : n_past;
+    const int P = np + i;
     const int lo = P - window + 1 > 0 ? P - window + 1 : 0;
-    const int nc = n_past > lo ? n_past - lo : 0, nk = nc + rows;
-    const int k0 = sp * per, k1 = min(nk, k0 + per);
+    const int nc = np > lo ? np - lo : 0, nk = nc + rows;
+    const int per_eff = p_dev ? (nk + S - 1) / S : per;
+    const int k0 = sp * per_eff, k1 = min(nk, k0 + per_eff);
     float* out = part + (((size_t) h * rows + i) * S + sp) * (kDfHd + 2);
     qs[d] = Q[((size_t) i * n_head + h) * kDfHd + d];
     __syncthreads();
@@ -358,12 +376,12 @@ __device__ __forceinline__ float df_bf(const uint16_t* t, size_t i) { return __u
 // the selector's greedy walk over the mask rows 0 .. n-1: `rank` threads (BF16 tables [V][rank])
 __global__ void df_walk_kernel(const int* cand, const float* lg, const float* gate, int k, int rank,
                                const uint16_t* prev_tab, const uint16_t* next_tab, int anchor, int n, int* tok,
-                               float* conf) {
+                               float* conf, const int* p_dev = nullptr) {
     __shared__ float as[1024];
     __shared__ float sv[kDfTopKMax];
     __shared__ int pred;
     const int r = threadIdx.x, lane = r & 31, w = r >> 5, nw = (int) (blockDim.x >> 5);
-    if (r == 0) pred = anchor;
+    if (r == 0) pred = p_dev ? p_dev[1] : anchor;
     __syncthreads();
     for (int i = 0; i < n; ++i) {
         as[r] = df_bf(prev_tab, (size_t) pred * rank + r) * gate[(size_t) i * rank + r];
@@ -394,6 +412,127 @@ __global__ void df_silu_mul_f32_kernel(float* g, const float* u, int n) {
     if (i < n) {
         const float x = g[i];
         g[i] = x / (1.0f + __expf(-x)) * u[i];
+    }
+}
+// Fused Q+K+V BF16 GEMV for DFlash2 attention: 1 launch instead of 3, reads x once per output row
+template <int T>
+__global__ void __launch_bounds__(256) df_gemv_qkv_kernel(const uint16_t* __restrict__ Wq,
+                                                          const uint16_t* __restrict__ Wk,
+                                                          const uint16_t* __restrict__ Wv, int qd, int kvd, int K,
+                                                          const float* __restrict__ x, float* __restrict__ yq,
+                                                          float* __restrict__ yk, float* __restrict__ yv) {
+    const int g = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    const int tot = qd + 2 * kvd;
+    if (g >= tot) return;
+    const uint16_t* W;
+    float* y;
+    int n, ldy;
+    if (g < qd) {
+        W = Wq; y = yq; n = g; ldy = qd;
+    } else if (g < qd + kvd) {
+        W = Wk; y = yk; n = g - qd; ldy = kvd;
+    } else {
+        W = Wv; y = yv; n = g - qd - kvd; ldy = kvd;
+    }
+    const uint4* w = (const uint4*) (W + (size_t) n * K);
+    float acc[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) acc[t] = 0.0f;
+    for (int i = lane; i < K / 8; i += 32) {
+        const uint4 q = __ldg(w + i);
+        const uint32_t u[4] = {q.x, q.y, q.z, q.w};
+        float wf[8];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) wf[2 * j] = __uint_as_float(u[j] << 16), wf[2 * j + 1] = __uint_as_float(u[j] & 0xFFFF0000u);
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float4 a = __ldg((const float4*) (x + (size_t) t * K) + 2 * i);
+            const float4 b = __ldg((const float4*) (x + (size_t) t * K) + 2 * i + 1);
+            acc[t] += wf[0] * a.x + wf[1] * a.y + wf[2] * a.z + wf[3] * a.w + wf[4] * b.x + wf[5] * b.y + wf[6] * b.z +
+                      wf[7] * b.w;
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        const float v = df_warp_sum(acc[t]);
+        if (lane == 0) y[(size_t) t * ldy + n] = v;
+    }
+}
+void df_mv_qkv(const uint16_t* Wq, const uint16_t* Wk, const uint16_t* Wv, int qd, int kvd, int K, const float* x,
+               int T, float* yq, float* yk, float* yv, cudaStream_t s) {
+    const dim3 g((unsigned) ((qd + 2 * kvd + 7) / 8)), b(256);
+    switch (T) {
+        case 1: df_gemv_qkv_kernel<1><<<g, b, 0, s>>>(Wq, Wk, Wv, qd, kvd, K, x, yq, yk, yv); break;
+        case 2: df_gemv_qkv_kernel<2><<<g, b, 0, s>>>(Wq, Wk, Wv, qd, kvd, K, x, yq, yk, yv); break;
+        case 3: df_gemv_qkv_kernel<3><<<g, b, 0, s>>>(Wq, Wk, Wv, qd, kvd, K, x, yq, yk, yv); break;
+        case 4: df_gemv_qkv_kernel<4><<<g, b, 0, s>>>(Wq, Wk, Wv, qd, kvd, K, x, yq, yk, yv); break;
+        case 5: df_gemv_qkv_kernel<5><<<g, b, 0, s>>>(Wq, Wk, Wv, qd, kvd, K, x, yq, yk, yv); break;
+        case 6: df_gemv_qkv_kernel<6><<<g, b, 0, s>>>(Wq, Wk, Wv, qd, kvd, K, x, yq, yk, yv); break;
+        case 7: df_gemv_qkv_kernel<7><<<g, b, 0, s>>>(Wq, Wk, Wv, qd, kvd, K, x, yq, yk, yv); break;
+        default: df_gemv_qkv_kernel<8><<<g, b, 0, s>>>(Wq, Wk, Wv, qd, kvd, K, x, yq, yk, yv); break;
+    }
+}
+// Fused gate + up + SiLU for DFlash2 MLP: reads x once, eliminates up buffer traffic and 2 launches per layer
+template <int T>
+__global__ void __launch_bounds__(256) df_gemv_gu_silu_kernel(const uint16_t* __restrict__ Wg,
+                                                              const uint16_t* __restrict__ Wu, int N, int K,
+                                                              const float* __restrict__ x, float* __restrict__ y,
+                                                              int ldy) {
+    const int n = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (n >= N) return;
+    const uint4* wg = (const uint4*) (Wg + (size_t) n * K);
+    const uint4* wu = (const uint4*) (Wu + (size_t) n * K);
+    float ag[T], au[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) ag[t] = 0.0f, au[t] = 0.0f;
+    for (int i = lane; i < K / 8; i += 32) {
+        const uint4 qg = __ldg(wg + i);
+        const uint4 qu = __ldg(wu + i);
+        const uint32_t ug[4] = {qg.x, qg.y, qg.z, qg.w};
+        const uint32_t uu[4] = {qu.x, qu.y, qu.z, qu.w};
+        float wgf[8], wuf[8];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            wgf[2 * j] = __uint_as_float(ug[j] << 16), wgf[2 * j + 1] = __uint_as_float(ug[j] & 0xFFFF0000u);
+            wuf[2 * j] = __uint_as_float(uu[j] << 16), wuf[2 * j + 1] = __uint_as_float(uu[j] & 0xFFFF0000u);
+        }
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float4 a = __ldg((const float4*) (x + (size_t) t * K) + 2 * i);
+            const float4 b = __ldg((const float4*) (x + (size_t) t * K) + 2 * i + 1);
+            ag[t] += wgf[0] * a.x + wgf[1] * a.y + wgf[2] * a.z + wgf[3] * a.w + wgf[4] * b.x + wgf[5] * b.y +
+                     wgf[6] * b.z + wgf[7] * b.w;
+            au[t] += wuf[0] * a.x + wuf[1] * a.y + wuf[2] * a.z + wuf[3] * a.w + wuf[4] * b.x + wuf[5] * b.y +
+                     wuf[6] * b.z + wuf[7] * b.w;
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        const float vg = df_warp_sum(ag[t]);
+        const float vu = df_warp_sum(au[t]);
+        if (lane == 0) y[(size_t) t * ldy + n] = (vg / (1.0f + __expf(-vg))) * vu;
+    }
+}
+__global__ void df_init_h_kernel(const float* __restrict__ anchor_h, const float* __restrict__ mask_h, int E, int B,
+                                 float* __restrict__ h) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= E) return;
+    h[i] = anchor_h[i];
+    const float mv = mask_h[i];
+    for (int t = 1; t < B; ++t) h[(size_t) t * E + i] = mv;
+}
+void df_mv_gu_silu(const uint16_t* Wg, const uint16_t* Wu, int N, int K, const float* x, int T, float* y, int ldy,
+                   cudaStream_t s) {
+    const dim3 g((unsigned) ((N + 7) / 8)), b(256);
+    switch (T) {
+        case 1: df_gemv_gu_silu_kernel<1><<<g, b, 0, s>>>(Wg, Wu, N, K, x, y, ldy); break;
+        case 2: df_gemv_gu_silu_kernel<2><<<g, b, 0, s>>>(Wg, Wu, N, K, x, y, ldy); break;
+        case 3: df_gemv_gu_silu_kernel<3><<<g, b, 0, s>>>(Wg, Wu, N, K, x, y, ldy); break;
+        case 4: df_gemv_gu_silu_kernel<4><<<g, b, 0, s>>>(Wg, Wu, N, K, x, y, ldy); break;
+        case 5: df_gemv_gu_silu_kernel<5><<<g, b, 0, s>>>(Wg, Wu, N, K, x, y, ldy); break;
+        case 6: df_gemv_gu_silu_kernel<6><<<g, b, 0, s>>>(Wg, Wu, N, K, x, y, ldy); break;
+        case 7: df_gemv_gu_silu_kernel<7><<<g, b, 0, s>>>(Wg, Wu, N, K, x, y, ldy); break;
+        default: df_gemv_gu_silu_kernel<8><<<g, b, 0, s>>>(Wg, Wu, N, K, x, y, ldy); break;
     }
 }
 // IK2_DF_GEMV=0: the drafting step's products through hipBLAS (BF16 inputs) as before
@@ -437,6 +576,10 @@ struct Df {
     float* mask_h = nullptr;
     float* conf_h = nullptr;
     int* tok_h = nullptr;
+    int* d_params = nullptr;   // [0] = P, [1] = anchor (for HIP Graph capture)
+    int* h_params = nullptr;
+    cudaGraphExec_t graph_exec[2] = {nullptr, nullptr};   // 0: nk<=256 (single), 1: nk>256 (split S=16)
+    int graph_n[2] = {0, 0}, graph_nr[2] = {0, 0}, graph_nv[2] = {0, 0};
 };
 
 namespace {
@@ -575,6 +718,8 @@ Drafter* df_load(const std::string& st_path, const std::string& cfg, int C, int 
     m->featf = dalloc<float>((size_t) B * Kx);
     cu(cudaHostAlloc(&m->tok_h, B * sizeof(int), cudaHostAllocDefault), "tok_h");
     cu(cudaHostAlloc(&m->conf_h, B * sizeof(float), cudaHostAllocDefault), "conf_h");
+    m->d_params = dalloc<int>(2);
+    cu(cudaHostAlloc(&m->h_params, 2 * sizeof(int), cudaHostAllocDefault), "df_params");
     d->x16 = (__half*) dalloc<uint16_t>((size_t) B * E);
     std::fprintf(stderr,
                  "drafter: DFlash2, %d layers, hidden %d, %d heads (%d kv), block %d, window %d, selector top-%d rank "
@@ -631,83 +776,122 @@ void df_propose(Drafter* d, int anchor, const float* anchor_h, int P, int n_rows
               cd = m->cdyn;
     if (n < 1) return;
     if (!m->mask_h) throw std::runtime_error("drafter (DFlash2): no mask row (set_mask_row)");
-    cu(cudaMemcpyAsync(m->h, anchor_h, (size_t) E * 4, cudaMemcpyDeviceToDevice, d->s), "anchor");
-    for (int t = 1; t < B; ++t)
-        cu(cudaMemcpyAsync(m->h + (size_t) t * E, m->mask_h, (size_t) E * 4, cudaMemcpyDeviceToDevice, d->s), "mask");
+    df_init_h_kernel<<<(E + 255) / 256, 256, 0, d->s>>>(anchor_h, m->mask_h, E, B, m->h);
     const float scale = 1.0f / std::sqrt((float) kDfHd);
     const int lo0 = std::max(0, P - m->window + 1);
     const size_t smem = (size_t) (P - lo0 + B) * sizeof(float);
     (void) cudaGetLastError();   // (the window's scores: at most (window + block) floats, ~8 KiB - no attribute needed)
     const int nb = (B * E + 255) / 256;
     const bool gv = df_gemv_on();
+    static const bool split = !(getenv("IK2_DF_ATTN_SPLIT") && !atoi(getenv("IK2_DF_ATTN_SPLIT")));
+    static const bool use_graph = !(getenv("IK2_DF_GRAPH") && !atoi(getenv("IK2_DF_GRAPH")));
+    const int nk = P - lo0 + B;
+    const bool can_graph = use_graph && gv && (split || nk <= 256);
+    const int gmode = (split && nk > 256) ? 1 : 0;
+
     // y = x . W^T for the block's float rows
     const auto prod = [&](const uint16_t* W, int N, int K, const float* x, int T, float* y, int ldy) {
         if (gv) return df_mv(W, N, K, x, T, y, ldy, d->s);
         k::to_bf16(x, (size_t) T * K, m->x16, d->s);
         gemm_bf(d, W, N, K, m->x16, T, y, ldy);
     };
-    for (int il = 0; il < m->L; ++il) {
-        const auto& l = m->Ls[(size_t) il];
-        df_rms_kernel<<<B, 256, 0, d->s>>>(m->h, l.in_norm, m->eps, E, m->x);
-        prod(l.wac, cd, E, m->x, B, m->cbuf, cd);
-        df_conv_kernel<<<B, 256, 0, d->s>>>(m->x, m->cbuf, cd, l.attn_base, 0, E, m->taps, m->group, m->xc);
-        prod(l.wq, qd, E, m->xc, B, m->q, qd);
-        prod(l.wk, kvd, E, m->xc, B, m->kb, kvd);
-        prod(l.wv, kvd, E, m->xc, B, m->vb, kvd);
-        df_head_norm_rope_kernel<<<dim3(m->H, B), kDfHd / 2, 0, d->s>>>(m->q, m->H, l.q_norm, m->eps, P, m->theta);
-        df_head_norm_rope_kernel<<<dim3(m->KV, B), kDfHd / 2, 0, d->s>>>(m->kb, m->KV, l.k_norm, m->eps, P, m->theta);
-        const size_t lay = (size_t) il * m->ring * kvd;
-        // (IK2_DF_ATTN_SPLIT=0: one block a (head, row) walking all its keys, as before)
-        static const bool split = !(getenv("IK2_DF_ATTN_SPLIT") && !atoi(getenv("IK2_DF_ATTN_SPLIT")));
-        const int nk = P - lo0 + B;
-        if (split && nk > 256) {
-            const int S = std::min(16, (nk + 255) / 256), per = (nk + S - 1) / S;
-            df_attn_split_kernel<<<dim3(m->H, B, S), kDfHd, 0, d->s>>>(m->q, m->Kr + lay, m->Vr + lay, m->kv_pos, m->kb,
-                                                                       m->vb, B, m->H, m->KV, P, m->ring, m->window,
-                                                                       scale, per, m->attn_part);
-            df_attn_merge_kernel<<<dim3(m->H, B), kDfHd, 0, d->s>>>(m->attn_part, B, m->H, S, m->a);
-        } else {
-            df_attn_kernel<<<dim3(m->H, B), kDfHd, smem, d->s>>>(m->q, m->Kr + lay, m->Vr + lay, m->kv_pos, m->kb, m->vb,
-                                                                 B, m->H, m->KV, P, m->ring, m->window, scale, m->a);
+    const auto emit_body = [&](const int* p_dev, bool force_split, size_t attn_smem) {
+        for (int il = 0; il < m->L; ++il) {
+            const auto& l = m->Ls[(size_t) il];
+            df_rms_kernel<<<B, 256, 0, d->s>>>(m->h, l.in_norm, m->eps, E, m->x);
+            prod(l.wac, cd, E, m->x, B, m->cbuf, cd);
+            df_conv_kernel<<<B, 256, 0, d->s>>>(m->x, m->cbuf, cd, l.attn_base, 0, E, m->taps, m->group, m->xc);
+            if (gv) {
+                df_mv_qkv(l.wq, l.wk, l.wv, qd, kvd, E, m->xc, B, m->q, m->kb, m->vb, d->s);
+            } else {
+                prod(l.wq, qd, E, m->xc, B, m->q, qd);
+                prod(l.wk, kvd, E, m->xc, B, m->kb, kvd);
+                prod(l.wv, kvd, E, m->xc, B, m->vb, kvd);
+            }
+            df_head_norm_rope_kernel<<<dim3(m->H, B), kDfHd / 2, 0, d->s>>>(m->q, m->H, l.q_norm, m->eps, P, m->theta,
+                                                                            p_dev);
+            df_head_norm_rope_kernel<<<dim3(m->KV, B), kDfHd / 2, 0, d->s>>>(m->kb, m->KV, l.k_norm, m->eps, P,
+                                                                             m->theta, p_dev);
+            const size_t lay = (size_t) il * m->ring * kvd;
+            if (force_split) {
+                const int S = p_dev ? 16 : std::min(16, (nk + 255) / 256);
+                const int per = (nk + S - 1) / S;
+                df_attn_split_kernel<<<dim3(m->H, B, S), kDfHd, 0, d->s>>>(m->q, m->Kr + lay, m->Vr + lay, m->kv_pos,
+                                                                           m->kb, m->vb, B, m->H, m->KV, P, m->ring,
+                                                                           m->window, scale, per, m->attn_part, p_dev);
+                df_attn_merge_kernel<<<dim3(m->H, B), kDfHd, 0, d->s>>>(m->attn_part, B, m->H, S, m->a);
+            } else {
+                df_attn_kernel<<<dim3(m->H, B), kDfHd, attn_smem, d->s>>>(m->q, m->Kr + lay, m->Vr + lay, m->kv_pos,
+                                                                          m->kb, m->vb, B, m->H, m->KV, P, m->ring,
+                                                                          m->window, scale, m->a, p_dev);
+            }
+            prod(l.wo, E, qd, m->a, B, m->o, E);
+            df_conv_add_kernel<<<B, 256, 0, d->s>>>(m->o, m->cbuf, cd, l.attn_base, 1, E, m->taps, m->group, m->h);
+            df_rms_kernel<<<B, 256, 0, d->s>>>(m->h, l.post_norm, m->eps, E, m->x);
+            prod(l.wmc, cd, E, m->x, B, m->cbuf, cd);
+            df_conv_kernel<<<B, 256, 0, d->s>>>(m->x, m->cbuf, cd, l.mlp_base, 0, E, m->taps, m->group, m->xc);
+            if (gv) {
+                df_mv_gu_silu(l.wg, l.wu, m->F, E, m->xc, B, m->gt, m->F, d->s);
+                df_mv(l.wd, E, m->F, m->gt, B, m->o, E, d->s);
+            } else {
+                prod(l.wg, m->F, E, m->xc, B, m->gt, m->F);
+                prod(l.wu, m->F, E, m->xc, B, m->up, m->F);
+                df_silu_mul_kernel<<<(B * m->F + 255) / 256, 256, 0, d->s>>>(m->gt, m->up, B * m->F, m->act16);
+                gemm_bf(d, l.wd, E, m->F, m->act16, B, m->o, E);
+            }
+            df_conv_add_kernel<<<B, 256, 0, d->s>>>(m->o, m->cbuf, cd, l.mlp_base, 1, E, m->taps, m->group, m->h);
         }
-        prod(l.wo, E, qd, m->a, B, m->o, E);
-        df_conv_kernel<<<B, 256, 0, d->s>>>(m->o, m->cbuf, cd, l.attn_base, 1, E, m->taps, m->group, m->xc);
-        df_add_kernel<<<nb, 256, 0, d->s>>>(m->h, m->xc, B * E);
-        df_rms_kernel<<<B, 256, 0, d->s>>>(m->h, l.post_norm, m->eps, E, m->x);
-        prod(l.wmc, cd, E, m->x, B, m->cbuf, cd);
-        df_conv_kernel<<<B, 256, 0, d->s>>>(m->x, m->cbuf, cd, l.mlp_base, 0, E, m->taps, m->group, m->xc);
-        prod(l.wg, m->F, E, m->xc, B, m->gt, m->F);
-        prod(l.wu, m->F, E, m->xc, B, m->up, m->F);
-        if (gv) {
-            df_silu_mul_f32_kernel<<<(B * m->F + 255) / 256, 256, 0, d->s>>>(m->gt, m->up, B * m->F);
-            df_mv(l.wd, E, m->F, m->gt, B, m->o, E, d->s);
-        } else {
-            df_silu_mul_kernel<<<(B * m->F + 255) / 256, 256, 0, d->s>>>(m->gt, m->up, B * m->F, m->act16);
-            gemm_bf(d, l.wd, E, m->F, m->act16, B, m->o, E);
+        // the mask rows' final norm, the target's head, the selector's gate, the candidates and the walk
+        df_rms_kernel<<<n, 256, 0, d->s>>>(m->h + E, m->norm, m->eps, E, m->x);
+        k::to_f16(m->x, (size_t) n * E, (uint16_t*) d->x16, d->s);
+        if (d->head_raw)
+            k::mv_blocks_multi(d->head_type, d->head_raw, n_rows, E, (const uint16_t*) d->x16, n, d->base, n_rows,
+                               d->s);
+        else if (d->head_q8)
+            k::q8_tile(d->head_q8, d->head_q8d, n_rows, E, (const uint16_t*) d->x16, n, d->base, n_rows, d->s);
+        else
+            throw std::runtime_error("drafter (DFlash2): the target's head is neither its GGUF blocks nor planar Q8_0");
+        prod(m->sel_hidden, m->rank, E, m->x, n, m->sg, m->rank);
+        const int V = std::min(n_vocab, d->V);
+        const int slice = (V + kDfSlices - 1) / kDfSlices;
+        df_topk_part_kernel<<<dim3(kDfSlices, (unsigned) n), 256, (size_t) slice * 4, d->s>>>(
+            d->base, n_rows, V, m->top_k, slice, m->part_id, m->part_lg);
+        df_topk_merge_kernel<<<n, 32, (size_t) kDfSlices * m->top_k * 8, d->s>>>(m->part_id, m->part_lg, m->top_k,
+                                                                                m->sel_id, m->sel_lg);
+        df_walk_kernel<<<1, m->rank, 0, d->s>>>(m->sel_id, m->sel_lg, m->sg, m->top_k, m->rank, m->sel_prev,
+                                                m->sel_next, anchor, n, m->tok, m->conf, p_dev);
+        cu(cudaMemcpyAsync(m->tok_h, m->tok, (size_t) n * 4, cudaMemcpyDeviceToHost, d->s), "tokens");
+        cu(cudaMemcpyAsync(m->conf_h, m->conf, (size_t) n * 4, cudaMemcpyDeviceToHost, d->s), "conf");
+    };
+
+    if (can_graph) {
+        m->h_params[0] = P;
+        m->h_params[1] = anchor;
+        cu(cudaMemcpyAsync(m->d_params, m->h_params, 2 * sizeof(int), cudaMemcpyHostToDevice, d->s), "df params");
+        if (!m->graph_exec[gmode] || m->graph_n[gmode] != n || m->graph_nr[gmode] != n_rows ||
+            m->graph_nv[gmode] != n_vocab) {
+            if (m->graph_exec[gmode]) {
+                (void) cudaGraphExecDestroy(m->graph_exec[gmode]);
+                m->graph_exec[gmode] = nullptr;
+            }
+            cudaGraph_t gr = nullptr;
+#ifdef IK2_HIP
+            cu(cudaStreamBeginCapture(d->s, hipStreamCaptureModeRelaxed), "df graph begin");
+#else
+            cu(cudaStreamBeginCapture(d->s, cudaStreamCaptureModeRelaxed), "df graph begin");
+#endif
+            emit_body(m->d_params, gmode == 1, 264 * sizeof(float));
+            cu(cudaStreamEndCapture(d->s, &gr), "df graph end");
+            cu(cudaGraphInstantiate(&m->graph_exec[gmode], gr, nullptr, nullptr, 0), "df graph inst");
+            (void) cudaGraphDestroy(gr);
+            m->graph_n[gmode] = n;
+            m->graph_nr[gmode] = n_rows;
+            m->graph_nv[gmode] = n_vocab;
         }
-        df_conv_kernel<<<B, 256, 0, d->s>>>(m->o, m->cbuf, cd, l.mlp_base, 1, E, m->taps, m->group, m->xc);
-        df_add_kernel<<<nb, 256, 0, d->s>>>(m->h, m->xc, B * E);
+        cu(cudaGraphLaunch(m->graph_exec[gmode], d->s), "df graph launch");
+    } else {
+        emit_body(nullptr, gmode == 1, smem);
     }
-    // the mask rows' final norm, the target's head, the selector's gate, the candidates and the walk
-    df_rms_kernel<<<n, 256, 0, d->s>>>(m->h + E, m->norm, m->eps, E, m->x);
-    k::to_f16(m->x, (size_t) n * E, (uint16_t*) d->x16, d->s);
-    if (d->head_raw)
-        k::mv_blocks_multi(d->head_type, d->head_raw, n_rows, E, (const uint16_t*) d->x16, n, d->base, n_rows, d->s);
-    else if (d->head_q8)
-        k::q8_tile(d->head_q8, d->head_q8d, n_rows, E, (const uint16_t*) d->x16, n, d->base, n_rows, d->s);
-    else
-        throw std::runtime_error("drafter (DFlash2): the target's head is neither its GGUF blocks nor planar Q8_0");
-    prod(m->sel_hidden, m->rank, E, m->x, n, m->sg, m->rank);
-    const int V = std::min(n_vocab, d->V);
-    const int slice = (V + kDfSlices - 1) / kDfSlices;
-    df_topk_part_kernel<<<dim3(kDfSlices, (unsigned) n), 256, (size_t) slice * 4, d->s>>>(
-        d->base, n_rows, V, m->top_k, slice, m->part_id, m->part_lg);
-    df_topk_merge_kernel<<<n, 32, (size_t) kDfSlices * m->top_k * 8, d->s>>>(m->part_id, m->part_lg, m->top_k,
-                                                                            m->sel_id, m->sel_lg);
-    df_walk_kernel<<<1, m->rank, 0, d->s>>>(m->sel_id, m->sel_lg, m->sg, m->top_k, m->rank, m->sel_prev, m->sel_next,
-                                            anchor, n, m->tok, m->conf);
-    cu(cudaMemcpyAsync(m->tok_h, m->tok, (size_t) n * 4, cudaMemcpyDeviceToHost, d->s), "tokens");
-    cu(cudaMemcpyAsync(m->conf_h, m->conf, (size_t) n * 4, cudaMemcpyDeviceToHost, d->s), "conf");
     cu(cudaStreamSynchronize(d->s), "propose (DFlash2)");
     std::memcpy(out, m->tok_h, (size_t) n * sizeof(int));
 }

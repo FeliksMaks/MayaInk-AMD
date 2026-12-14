@@ -1535,7 +1535,7 @@ void loop_gates_chunk(Work& W, const k::LoopGate* gt, int n, int T, int C, int R
     const float one = 1.0f, zero = 0.0f;
     float *a1 = W.lp_a, *a2 = a1 + (size_t) T * R, *g = a2 + (size_t) T * R;
     float *f = W.lp_f, *gn = f + (size_t) T * C;
-    static const int skip = 0;   // (a timing probe of the development build, off here)
+    static const int skip = getenv("IK2_GATE_SKIP") ? atoi(getenv("IK2_GATE_SKIP")) : 0;   // (timing only: wrong answers)
     if (skip & 4) return;
     for (int j = 0; j < n; ++j) {
         if (!(skip & 1) && k::loop_gate_downmix_rdna(gt[j].x, gt[j].m, gt[j].D, T, C, R, eps, g, g_s)) {
@@ -2505,10 +2505,11 @@ __global__ void stage_selected_experts(const uint8_t* const* table, const uint8_
         selected[slot] = (const uint8_t*)dst;
 }
 
-// (timing probes of the development build, off here)
-static const int g_dup = 0;
-static const int g_skip = 0;   // (timing only, wrong answers: the groups left out)
-static const int g_dbl = 0;     // (timing only: the token queued that many times more)
+// (AMD port, timing only) IK2_DUP=bits: a group of the token's launches run twice - 1 norms, 2 projections,
+// 4 attention, 8 wo, 16 router, 32 experts, 64 combine, 128 head; the extra time is the group's cost
+static const int g_dup = getenv("IK2_DUP") ? atoi(getenv("IK2_DUP")) : 0;
+static const int g_skip = getenv("IK2_SKIP") ? atoi(getenv("IK2_SKIP")) : 0;   // (timing only, wrong answers: the groups left out)
+static const int g_dbl = getenv("IK2_DBL") ? atoi(getenv("IK2_DBL")) : 0;     // (timing only: the token queued that many times more)
 // (AMD port) IK2_KPROF=1: a wall-clock profile of the resident token - a sync and the host clock at each group's end
 // (graph off), averaged over the tokens; mark 10 is an empty mark (the cost of one sync, subtracted)
 static const bool g_kprof = getenv("IK2_KPROF") && atoi(getenv("IK2_KPROF"));
@@ -2844,7 +2845,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         } else
 #endif
         // (AMD port, timing only - wrong output: IK2_ABL=1 skips the experts of the layers not NVFP4, 2 all experts)
-        static const int abl = 0;
+        static const int abl = getenv("IK2_ABL") ? atoi(getenv("IK2_ABL")) : 0;
         KM(5);
         for (int dup_i = 0; dup_i < ((g_skip & 32) ? 0 : (g_dup & 32) ? 2 : 1); ++dup_i) 
         if (!(abl & 2) && !((abl & 1) && Ly.ty[0] != k::kNVFP4))
@@ -3449,6 +3450,22 @@ struct SpecCtl {
     }
 };
 
+// (AMD port, IK2_DRAFT_POLICY=1) a tiny decision model on the CPU in place of the fixed confidence cut: the drafter's
+// confidence of each draft -> the chance it is accepted (given the drafts before it were), learned online in 10
+// confidence bins with decayed counts; the window width with the most expected tokens per measured second of that
+// width (SpecCtl's c[b]) is verified.  Greedy output is unchanged (only how many drafts are checked changes).
+struct DraftPolicy {
+    bool on = getenv("IK2_DRAFT_POLICY") && atoi(getenv("IK2_DRAFT_POLICY"));
+    double keep = getenv("IK2_POLICY_DECAY") ? atof(getenv("IK2_POLICY_DECAY")) : 0.98;
+    double acc[10], tot[10];
+    DraftPolicy() { for (int i = 0; i < 10; ++i) acc[i] = 0.2 + 0.075 * i, tot[i] = 1.0; }   // (prior ~ the confidence)
+    static int bin(float c) { return std::min(9, std::max(0, (int) (c * 10.0f))); }
+    double p(float c) const { const int b = bin(c); return acc[b] / tot[b]; }
+    void update(float c, bool ok) { const int b = bin(c); acc[b] = keep * acc[b] + (ok ? 1.0 : 0.0); tot[b] = keep * tot[b] + 1.0; }
+};
+static DraftPolicy g_policy;
+static SpecCtl* g_spec_ctl = nullptr;
+
 // One speculative step: the anchor (the last chosen token, not run yet) at position P, B - 1 drafts after it, the B
 // verified as one window.  next: the tokens chosen after the anchor - the accepted drafts and the target's own next
 // token (the last: not run yet, the next step's anchor), cut after a stop token.  The anchor and next but its last
@@ -3472,7 +3489,20 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int& B
     // (AMD port) IK2_DRAFT_CONF=p: the window cut at the first draft the drafter is less than p sure of (DFlash2's
     // selector confidence; at least one draft kept) - the drafts likely rejected are not verified
     static const float conf_min = getenv("IK2_DRAFT_CONF") ? (float) atof(getenv("IK2_DRAFT_CONF")) : 0.8f;   // (0: off)
-    if (conf_min > 0.0f)
+    float cfv[kBlockMax] = {};
+    const float* cf0 = ik2::draft::last_conf(drafter);
+    if (cf0) for (int j = 0; j < B - 1; ++j) cfv[j] = cf0[j];
+    if (g_policy.on && cf0 && g_spec_ctl && B > 2) {
+        double e = 1.0, pr = 1.0, best = -1.0;
+        int bb = 2;
+        for (int b = 2; b <= B; ++b) {
+            pr *= g_policy.p(cfv[b - 2]);
+            e += pr;
+            const double v = e / std::max(1e-6, g_spec_ctl->c[b]);
+            if (v > best) best = v, bb = b;
+        }
+        B = bb;
+    } else if (conf_min > 0.0f)
         if (const float* cf = ik2::draft::last_conf(drafter)) {
             int keep = 1;
             while (keep < B - 1 && cf[keep] >= conf_min) ++keep;
@@ -3500,6 +3530,8 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int& B
         }
         int n = 0;
         while (n < B - 1 && dr[n] == g[n]) ++n;
+        if (cf0)   // (the policy learns from every verified draft: accepted up to n, the n-th rejected)
+            for (int j = 0; j < B - 1 && j <= n; ++j) g_policy.update(cfv[j], j < n);
         for (int j = 0; j < n; ++j) next.push_back(dr[j]);
         next.push_back(g[n]);
     } else {
@@ -6173,6 +6205,7 @@ int main(int argc, char** argv) {
                     sc.temp = temp, sc.top_p = top_p, sc.top_k = top_k, sc.rng = &rng;
                     std::vector<int> next;
                     const double ts = now();
+                    g_spec_ctl = &sctl;
                     spec_step(M, drafter, tok, (int) hist.size(), B, sc, stops, next);
                     CU(cudaStreamSynchronize(g_s));
                     sctl.took_spec(B, (int) next.size() - 1, now() - ts);
@@ -6410,6 +6443,7 @@ int main(int argc, char** argv) {
                 out.push_back(anchor);
                 continue;
             }
+            g_spec_ctl = &ctl;
             spec_step(M, drafter, anchor, P, B, sc, std::vector<int>{}, next);
             CU(cudaStreamSynchronize(g_s));
             ctl.took_spec(B, (int) next.size() - 1, now() - ts);

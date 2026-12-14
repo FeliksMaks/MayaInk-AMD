@@ -162,7 +162,7 @@ __global__ void __launch_bounds__(128) experts_rdna_kernel(const uint8_t* const*
 #endif
 }
 
-// (AMD port; the 128-row tiles and the skipped padding fragments are the design of CIRU AI's
+// (AMD port of our build; the 128-row tiles and the skipped padding fragments are the design of CIRU AI's
 // hip_moe_prefill.hip, Apache-2.0, Copyright (c) 2026 CIRU AI) experts_rdna_kernel with tiles of up to 128 rows of one
 // expert: a 128-row weight tile is read and decoded once for four times the rows.  256 threads: warp w the tile's rows
 // 32 (w >> 1) .. (two fragments), columns 64 (w & 1) ..; every output is the same WMMA chain in the same K order - the
@@ -430,7 +430,7 @@ __global__ void __launch_bounds__(256) experts_rdna128_kernel(const uint8_t* con
 #endif
 }
 
-// (AMD port; after CIRU AI's 256-column tiles, Apache-2.0) ... 128 rows x 256 weight rows (GU: 128 of gate and
+// (AMD port of our build; after CIRU AI's 256-column tiles, Apache-2.0) ... 128 rows x 256 weight rows (GU: 128 of gate and
 // the same of up), K in steps of 32: 30 KB of shared memory; warp w the rows 64 (w >> 2) .., the weight rows 64 (w & 3) ..
 template <int TY, bool GU>
 __global__ void __launch_bounds__(256) experts_rdna256_kernel(const uint8_t* const* __restrict__ eptr,
@@ -537,7 +537,7 @@ __global__ void __launch_bounds__(256) experts_rdna256_kernel(const uint8_t* con
 #endif
 }
 
-// (AMD port) a dense matrix's prompt product on the matrix cores straight from its planar Q8_0 (int8
+// (AMD port of our build) a dense matrix's prompt product on the matrix cores straight from its planar Q8_0 (int8
 // values [N][K], FP16 scales [N][K / 32]): y [T][ldy] = x16 [T][K] . W^T, F32 sums - no FP16 decode of W and no BLAS.
 // The FP16 values are the decode's own (f16(d) x q rounded once, as decode_q8p_f16).  grid (ceil(N / 128),
 // ceil(T / 32)), 128 threads: warp w the tile's rows 16 (w & 1) .., columns 64 (w >> 1) ..
@@ -627,7 +627,7 @@ __global__ void __launch_bounds__(128) dense_q8p_rdna_kernel(const int8_t* __res
 #endif
 }
 
-// (AMD port) ... the same in tiles of 128 rows of X: a weight tile decoded once for four times the rows (experts_rdna128's
+// (AMD port of our build) ... the same in tiles of 128 rows of X: a weight tile decoded once for four times the rows (experts_rdna128's
 // layout; the same WMMA chains, the same bits)
 template <bool F16W>
 __global__ void __launch_bounds__(256) dense_rdna128_kernel(const int8_t* __restrict__ q, const uint16_t* __restrict__ qd,
@@ -1382,7 +1382,7 @@ template <class KVT>
 void attn_flash_rdna(const uint16_t* q16, int q_ld, const KVT* kc, const KVT* vc, int kv_cap, int H, int KV, int Tq,
                      int qpos0, float qk_scale, const float* bias, int extent, int window, int n_split, float* o_part,
                      float2* ml_part, cudaStream_t s) {
-    static const int f2 = std::getenv("IK2_FLASH2") ? std::atoi(std::getenv("IK2_FLASH2")) : 0;   // (0: the earlier kernel; 4 or 8: the lane-per-query kernel with that many warps a block; off by default)
+    static const int f2 = std::getenv("IK2_FLASH2") ? std::atoi(std::getenv("IK2_FLASH2")) : 0;   // (0: the kernel before; 4, 8: warps a block; off by itself: the user decides, PROGRESS.md)
     static const int f2nw = f2 == 8 ? 8 : 4;
     if constexpr (sizeof(KVT) == 2) {
         if (f2 && (((uintptr_t) kc | (uintptr_t) vc | (uintptr_t) q16) & 15) == 0) {
@@ -1478,7 +1478,7 @@ int experts_rdna_rows() {   // (a tile's rows of one expert: 128, or 32 with IK2
     static const int r = std::getenv("IK2_RDNA_M128") && !std::atoi(std::getenv("IK2_RDNA_M128")) ? 32 : 128;
     return r;
 }
-// (AMD port) Y [T][ldy] = X [T][K] . W^T in F32, W(n, k) = W[n ldn + k ldk] with ldk 1 or ldn 1: a block
+// (AMD port of our build) Y [T][ldy] = X [T][K] . W^T in F32, W(n, k) = W[n ldn + k ldk] with ldk 1 or ldn 1: a block
 // 32 rows of X by 64 columns, K in steps of 64 through shared memory, a thread 2 rows x 4 columns
 template <bool KFAST>   // ldk == 1 (else ldn == 1)
 __global__ void __launch_bounds__(256) gemm_f32_kernel(const float* __restrict__ X, int ldx, int T,
@@ -1527,7 +1527,7 @@ __global__ void __launch_bounds__(256) gemm_f32_kernel(const float* __restrict__
         if (tt + i < nt)
             *(float4*) (Y + (size_t) (t0 + tt + i) * ldy + n0 + nn) = make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
 }
-// (AMD port) a looped layer's gate down products for a chunk: a1 [T][64] = x D_x^T and a2 = m D_m^T
+// (AMD port of our build) a looped layer's gate down products for a chunk: a1 [T][64] = x D_x^T and a2 = m D_m^T
 // (D [64][2 C]: x's half, then m's), one launch for both (blockIdx.y), 32 tokens x 64 outputs a block of 128 threads,
 // 4 x 4 a thread; each output one F32 sum in k order
 constexpr int kGdT = 32, kGdK = 32, kGdLd = kGdK + 4;
@@ -1606,7 +1606,7 @@ bool loop_gate_down_rdna(const float* x, const float* m, const float* D, int T, 
     check("loop_gate_down_rdna");
     return true;
 }
-// (AMD port) the gate's down products and its mix in one kernel: a block of 32 tokens runs x's half,
+// (AMD port of our build) the gate's down products and its mix in one kernel: a block of 32 tokens runs x's half,
 // then m's, with each row's sum of squares taken from the loads it stages; g = a1 / rms(x) + a2 / rms(m)
 template <int NT>
 __global__ void __launch_bounds__(4 * NT) loop_gate_downmix_kernel(const float* __restrict__ x, const float* __restrict__ m,
@@ -1713,7 +1713,7 @@ bool gemm_f32_rdna(const float* X, int ldx, int T, const float* W, int N, int K,
     check("gemm_f32_rdna");
     return true;
 }
-// (AMD port) the relative bias of a prompt chunk's queries: relb [rows][extent] = r [rows][K] . proj
+// (AMD port of our build) the relative bias of a prompt chunk's queries: relb [rows][extent] = r [rows][K] . proj
 // [extent][K]^T in F32, kRbR rows a block: a lane a distance, r's values uniform over the warp (scalar registers)
 constexpr int kRbR = 16;
 __global__ void __launch_bounds__(256) relb_kernel(const float* __restrict__ r, const float* __restrict__ proj, int rows,
@@ -1745,7 +1745,7 @@ bool relb_rdna(const float* r, const float* proj, int rows, int extent, int K, f
     check("relb_rdna");
     return true;
 }
-// (AMD port) a gate's up products and blend in one launch, nothing materialized (the "zero-mat" idea of
+// (AMD port of our build) a gate's up products and blend in one launch, nothing materialized (the "zero-mat" idea of
 // CIRU AI's hip_glue_prefill.hip, Apache-2.0): f = g F, gn = g G, y = (1 - tanh f) x + tanh(gn) m over NTK tokens a block;
 // a lane a channel, g's values uniform over the warp (scalar registers), F's and G's rows read side by side
 constexpr int kGuT = 16;
@@ -1902,7 +1902,7 @@ void moe_rows_combine(const float* y32, const int* inv, const float* wtr, int T,
     moe_rows_combine_kernel<<<T, 256, 0, s>>>(y32, inv, wtr, K, C, out);
     check("moe_rows_combine");
 }
-// (AMD port) y [T][ldy] = x16 [T][K] . W^T, W planar Q8_0; false (nothing launched): not this shape or GPU
+// (AMD port of our build) y [T][ldy] = x16 [T][K] . W^T, W planar Q8_0; false (nothing launched): not this shape or GPU
 // (IK2_RDNA_DENSE=0: never)
 bool dense_q8p_rdna(const int8_t* q, const uint16_t* qd, int N, int K, const uint16_t* x16, int T, float* y, int ldy,
                     cudaStream_t s) {
@@ -1920,7 +1920,7 @@ bool dense_q8p_rdna(const int8_t* q, const uint16_t* qd, int N, int K, const uin
     check("dense_q8p_rdna");
     return true;
 }
-// (AMD port) y [T][ldy] = x16 [T][K] . W^T, W FP16 [N][K] (gemm16's product); false: not taken
+// (AMD port of our build) y [T][ldy] = x16 [T][K] . W^T, W FP16 [N][K] (gemm16's product); false: not taken
 // (IK2_RDNA_GEMM=0: never)
 bool dense_f16_rdna(const uint16_t* W, int N, int K, const uint16_t* x16, int T, float* y, int ldy, cudaStream_t s) {
     static const bool on = !(std::getenv("IK2_RDNA_GEMM") && !std::atoi(std::getenv("IK2_RDNA_GEMM"))) && rdna_wmma_gpu();

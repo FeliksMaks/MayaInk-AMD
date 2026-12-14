@@ -1,4 +1,4 @@
-# Serves the model through the upstream repository's OpenAI / Anthropic compatible server with this repository's engine.
+# Serves the model through the upstream repository's OpenAI-compatible server with this repository's engine.
 #   .\serve.ps1 -Upstream C:\src\maya-inkling-mini -Model C:\models\Inkling-2-Mini-UD-IQ4_XS.gguf [-Gpu 7900] [-Context 49152]
 # -Upstream: a checkout of alesha-pro/maya-inkling-mini at commit c520fd1 (only its Python server and tokenizer tool are used).
 # -Context: tokens of one chat. On a 20 GB card: up to 65536 with the FP16 cache, up to 131072 with -Fp8Kv.
@@ -32,7 +32,7 @@ $cfg = @{
     env = @{ IK2_GATE_BF16 = "1"; IK2_GATE_TILE = "64"; HIP_VISIBLE_DEVICES = "$idx" }
 }
 if ($Fp8Kv) { $cfg.env.IK2_KV = "fp8" }
-if ($Draft) { $cfg.args += @("--draft", $Draft) }   # (a DFlash2 or DSpark drafter: the same output, faster)
+if ($Draft) { $cfg.args += @("--draft", $Draft); $cfg.env.IK2_DRAFT_WIDTH = "8"; $cfg.env.IK2_DRAFT_POLICY = "1" }   # (a DFlash2 or DSpark drafter: the same output, faster)
 if (-not $NoGateFuse) { $cfg.env.IK2_GATE_FUSE = "16" }   # (-NoGateFuse: version 1.2.0's exact output)
 $cfgPath = Join-Path $here "build\serve-config.json"
 $cfg | ConvertTo-Json -Depth 5 | Set-Content -Path $cfgPath -Encoding utf8
