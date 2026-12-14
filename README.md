@@ -2,10 +2,18 @@
 
 A HIP engine for Thinking Machines Lab's [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) on AMD
 RDNA 3 and RDNA 3.5 GPUs under Windows, using Unsloth's `Inkling-2-Mini-UD-IQ4_XS.gguf` or ISTA-DASLab's smaller
-`Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf`. It is a port of the `maya-ik2`
-engine from [alesha-pro/maya-inkling-mini](https://github.com/alesha-pro/maya-inkling-mini) (commit `c520fd1`, written
-for CUDA on an RTX 3090), with new kernels for AMD's matrix cores, support for the extra weight formats of the IQ4_XS
-file, and a reworked single-token path.
+`Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf`.
+
+## Upstream Credits & Contributions
+
+This repository is heavily based on the original **Project Maya / Strata** work and would not exist without the upstream authors:
+
+- **peasantsmith & Project Maya / Strata contributors** ([alesha-pro/maya-inkling-mini](https://github.com/alesha-pro/maya-inkling-mini), commit `c520fd1`, MIT) — authors of the core `maya-ik2` engine architecture, serving stack, and original CUDA implementation (~63% of the active `src/ik2/` codebase).
+- **ggml / llama.cpp contributors** ([ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp), MIT) — i-quant grid tables (`third_party/ggml`) and reference correctness oracle.
+- **CIRU AI** ([Inkling-2-Mini-CIRU-Halo-Agent-gfx1151](https://github.com/ciru-ai/Inkling-2-Mini-CIRU-Halo-Agent-gfx1151), Apache-2.0) — RDNA 3.5 prompt-kernel design inspiration.
+- **Unsloth** (`UD-IQ4_XS`), **ISTA-DASLab** (`GSQ-RCO-IQ3_S`), and **incoai** (`Inkling-2-Mini-DFlash2`) — model quantizations and speculative drafter.
+
+**What this fork contributes (~37% of `src/ik2/` + `amd/`):** the Windows ROCm HIP port (`gfx1100` / `gfx1101` / `gfx1151`), RDNA 3 / 3.5 WMMA matrix-core prompt kernels, sub-warp 8/4-lane `gi8q` & plain-token `row_dot_i8` expert kernels, type-specialized `mv_blocks_multi`, and fused DFlash2 + pre-recorded HIP Graph capture.
 
 ## Results
 
