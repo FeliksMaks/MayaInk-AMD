@@ -3239,9 +3239,16 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
         k::mv_f16_rows(Ly.router16, c.E, C, W.xq, C, T, W.rlog, c.E, g_s);
         int* rtop = W.route_d;
         float* rw = (float*) (W.route_d + S);
-        k::route_rows(W.rlog, Ly.probs_b, T, c.E, c.K, c.route_scale, rtop, rw, g_s);
-        k::group_route(rtop, rw, S, c.K, Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], g_blk.blob, g_blk.n,
-                       g_blk.tok, g_blk.row, g_blk.sg, g_blk.su, g_blk.wt, g_blk.inv, g_s);
+        static const bool fuse_rg = (getenv("IK2_FUSE_RG") && atoi(getenv("IK2_FUSE_RG")));
+        if (fuse_rg && c.E <= 128 && S <= 64) {
+            k::route_and_group(W.rlog, Ly.probs_b, T, c.E, c.K, c.route_scale, Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1],
+                               Ly.tab_sc[2], g_blk.blob, g_blk.n, g_blk.tok, g_blk.row, g_blk.sg, g_blk.su, g_blk.wt,
+                               g_blk.inv, g_s);
+        } else {
+            k::route_rows(W.rlog, Ly.probs_b, T, c.E, c.K, c.route_scale, rtop, rw, g_s);
+            k::group_route(rtop, rw, S, c.K, Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], g_blk.blob,
+                           g_blk.n, g_blk.tok, g_blk.row, g_blk.sg, g_blk.su, g_blk.wt, g_blk.inv, g_s);
+        }
         KB(5);
 #ifdef IK2_HIP   // (AMD: the block kernels are mma - emulated; the scalar grouped ones unless IK2_BLOCK_MMA=1)
         static const bool block_mma = getenv("IK2_BLOCK_MMA") && atoi(getenv("IK2_BLOCK_MMA"));
@@ -3267,9 +3274,15 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                               g_s);
         }
         KB(6);
-        k::moe_combine_f32(W.y32, g_blk.inv, g_blk.wt, T, c.K, C, W.tmp, false, g_s);
-        k::conv_block(W.tmp, C, Ly.h_mlp, Ly.sc_mlp, nullptr, 0, 0, T, C, W.r, C, W.h, C, Ly.rec_old[3], Ly.rec_x[3],
-                      g_s);
+        static const bool fuse_mc = !(getenv("IK2_FUSE_MC_BLK") && !atoi(getenv("IK2_FUSE_MC_BLK")));
+        if (fuse_mc) {
+            k::moe_combine_conv_block(W.y32, g_blk.inv, g_blk.wt, T, c.K, C, Ly.h_mlp, Ly.sc_mlp, W.r, C, W.h, C,
+                                      Ly.rec_old[3], Ly.rec_x[3], g_s);
+        } else {
+            k::moe_combine_f32(W.y32, g_blk.inv, g_blk.wt, T, c.K, C, W.tmp, false, g_s);
+            k::conv_block(W.tmp, C, Ly.h_mlp, Ly.sc_mlp, nullptr, 0, 0, T, C, W.r, C, W.h, C, Ly.rec_old[3],
+                          Ly.rec_x[3], g_s);
+        }
         KB(7);
     }
     if (out_mode == OutMode::kNone) return;

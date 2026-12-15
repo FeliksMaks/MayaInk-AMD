@@ -103,6 +103,78 @@ __global__ void df_conv_add_kernel(const float* x, const float* c, int ldc, cons
         h[(size_t) t * E + e] += acc;
     }
 }
+// (Qwen4-authored + overseer-reviewed) float4-vectorized conv_add + RMS-norm fused kernel (E % 4 == 0, group % 4 == 0)
+__global__ void __launch_bounds__(256)
+df_conv_add_rms_kernel(const float* __restrict__ o, const float* __restrict__ c, int ldc,
+                       const float* __restrict__ base, int side, int E, int taps, int group,
+                       float* __restrict__ h, const float* __restrict__ norm_w, float eps,
+                       float* __restrict__ x_out, int skip_row0_for_x) {
+    __shared__ float red[32];
+    const int t = blockIdx.x;
+    const int ng = E / group;
+    const int E4 = E >> 2;
+    const float* ct = c + (size_t) t * ldc + (size_t) side * taps * ng;
+    const float* bs = base + (size_t) side * taps * E;
+    float* ht = h + (size_t) t * E;
+    float ss = 0.0f;
+    for (int e4 = threadIdx.x; e4 < E4; e4 += blockDim.x) {
+        const int e = e4 << 2;
+        const int g = e / group;
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+        for (int tap = 0; tap < taps && tap <= t; ++tap) {
+            const float cg = ct[tap * ng + g];
+            const float4 b4 = reinterpret_cast<const float4*>(bs + (size_t) tap * E + e)[0];
+            const float4 o4 = reinterpret_cast<const float4*>(o + (size_t) (t - tap) * E + e)[0];
+            acc0 += (cg + b4.x) * o4.x;
+            acc1 += (cg + b4.y) * o4.y;
+            acc2 += (cg + b4.z) * o4.z;
+            acc3 += (cg + b4.w) * o4.w;
+        }
+        float4 hv = reinterpret_cast<float4*>(ht + e)[0];
+        hv.x += acc0; ss += hv.x * hv.x;
+        hv.y += acc1; ss += hv.y * hv.y;
+        hv.z += acc2; ss += hv.z * hv.z;
+        hv.w += acc3; ss += hv.w * hv.w;
+        reinterpret_cast<float4*>(ht + e)[0] = hv;
+    }
+    const float r = rsqrtf(df_block_sum(ss, red) / (float) E + eps);
+    if (!skip_row0_for_x || t > 0) {
+        float* xo = x_out + (size_t) (t - skip_row0_for_x) * E;
+        for (int e4 = threadIdx.x; e4 < E4; e4 += blockDim.x) {
+            const int e = e4 << 2;
+            const float4 hv = reinterpret_cast<const float4*>(ht + e)[0];
+            const float4 wv = reinterpret_cast<const float4*>(norm_w + e)[0];
+            float4 ov = {hv.x * r * wv.x, hv.y * r * wv.y, hv.z * r * wv.z, hv.w * r * wv.w};
+            reinterpret_cast<float4*>(xo + e)[0] = ov;
+        }
+    }
+}
+__global__ void __launch_bounds__(256)
+df_conv_kernel_f4(const float* __restrict__ x, const float* __restrict__ c, int ldc,
+                  const float* __restrict__ base, int side, int E, int taps, int group,
+                  float* __restrict__ out) {
+    const int t = blockIdx.x;
+    const int ng = E / group;
+    const int E4 = E >> 2;
+    const float* ct = c + (size_t) t * ldc + (size_t) side * taps * ng;
+    const float* bs = base + (size_t) side * taps * E;
+    for (int e4 = threadIdx.x; e4 < E4; e4 += blockDim.x) {
+        const int e = e4 << 2;
+        const int g = e / group;
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+        for (int tap = 0; tap < taps && tap <= t; ++tap) {
+            const float cg = ct[tap * ng + g];
+            const float4 b4 = reinterpret_cast<const float4*>(bs + (size_t) tap * E + e)[0];
+            const float4 x4 = reinterpret_cast<const float4*>(x + (size_t) (t - tap) * E + e)[0];
+            acc0 += (cg + b4.x) * x4.x;
+            acc1 += (cg + b4.y) * x4.y;
+            acc2 += (cg + b4.z) * x4.z;
+            acc3 += (cg + b4.w) * x4.w;
+        }
+        float4 ov = {acc0, acc1, acc2, acc3};
+        reinterpret_cast<float4*>(out + (size_t) t * E + e)[0] = ov;
+    }
+}
 __global__ void df_add_kernel(float* h, const float* a, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) h[i] += a[i];
@@ -795,12 +867,18 @@ void df_propose(Drafter* d, int anchor, const float* anchor_h, int P, int n_rows
         k::to_bf16(x, (size_t) T * K, m->x16, d->s);
         gemm_bf(d, W, N, K, m->x16, T, y, ldy);
     };
+    static const bool fuse_rms_env = (getenv("IK2_DF_FUSE_RMS") && atoi(getenv("IK2_DF_FUSE_RMS")));
+    const bool fuse_rms = fuse_rms_env && (E % 4 == 0) && (m->group % 4 == 0);
     const auto emit_body = [&](const int* p_dev, bool force_split, size_t attn_smem) {
         for (int il = 0; il < m->L; ++il) {
             const auto& l = m->Ls[(size_t) il];
-            df_rms_kernel<<<B, 256, 0, d->s>>>(m->h, l.in_norm, m->eps, E, m->x);
+            if (!fuse_rms || il == 0)
+                df_rms_kernel<<<B, 256, 0, d->s>>>(m->h, l.in_norm, m->eps, E, m->x);
             prod(l.wac, cd, E, m->x, B, m->cbuf, cd);
-            df_conv_kernel<<<B, 256, 0, d->s>>>(m->x, m->cbuf, cd, l.attn_base, 0, E, m->taps, m->group, m->xc);
+            if (fuse_rms)
+                df_conv_kernel_f4<<<B, 256, 0, d->s>>>(m->x, m->cbuf, cd, l.attn_base, 0, E, m->taps, m->group, m->xc);
+            else
+                df_conv_kernel<<<B, 256, 0, d->s>>>(m->x, m->cbuf, cd, l.attn_base, 0, E, m->taps, m->group, m->xc);
             if (gv) {
                 df_mv_qkv(l.wq, l.wk, l.wv, qd, kvd, E, m->xc, B, m->q, m->kb, m->vb, d->s);
             } else {
@@ -826,10 +904,18 @@ void df_propose(Drafter* d, int anchor, const float* anchor_h, int P, int n_rows
                                                                           m->window, scale, m->a, p_dev);
             }
             prod(l.wo, E, qd, m->a, B, m->o, E);
-            df_conv_add_kernel<<<B, 256, 0, d->s>>>(m->o, m->cbuf, cd, l.attn_base, 1, E, m->taps, m->group, m->h);
-            df_rms_kernel<<<B, 256, 0, d->s>>>(m->h, l.post_norm, m->eps, E, m->x);
+            if (fuse_rms) {
+                df_conv_add_rms_kernel<<<B, 256, 0, d->s>>>(m->o, m->cbuf, cd, l.attn_base, 1, E, m->taps, m->group,
+                                                            m->h, l.post_norm, m->eps, m->x, 0);
+            } else {
+                df_conv_add_kernel<<<B, 256, 0, d->s>>>(m->o, m->cbuf, cd, l.attn_base, 1, E, m->taps, m->group, m->h);
+                df_rms_kernel<<<B, 256, 0, d->s>>>(m->h, l.post_norm, m->eps, E, m->x);
+            }
             prod(l.wmc, cd, E, m->x, B, m->cbuf, cd);
-            df_conv_kernel<<<B, 256, 0, d->s>>>(m->x, m->cbuf, cd, l.mlp_base, 0, E, m->taps, m->group, m->xc);
+            if (fuse_rms)
+                df_conv_kernel_f4<<<B, 256, 0, d->s>>>(m->x, m->cbuf, cd, l.mlp_base, 0, E, m->taps, m->group, m->xc);
+            else
+                df_conv_kernel<<<B, 256, 0, d->s>>>(m->x, m->cbuf, cd, l.mlp_base, 0, E, m->taps, m->group, m->xc);
             if (gv) {
                 df_mv_gu_silu(l.wg, l.wu, m->F, E, m->xc, B, m->gt, m->F, d->s);
                 df_mv(l.wd, E, m->F, m->gt, B, m->o, E, d->s);
@@ -839,10 +925,18 @@ void df_propose(Drafter* d, int anchor, const float* anchor_h, int P, int n_rows
                 df_silu_mul_kernel<<<(B * m->F + 255) / 256, 256, 0, d->s>>>(m->gt, m->up, B * m->F, m->act16);
                 gemm_bf(d, l.wd, E, m->F, m->act16, B, m->o, E);
             }
-            df_conv_add_kernel<<<B, 256, 0, d->s>>>(m->o, m->cbuf, cd, l.mlp_base, 1, E, m->taps, m->group, m->h);
+            if (fuse_rms) {
+                const bool last = (il + 1 == m->L);
+                const float* nw = last ? m->norm : m->Ls[(size_t) (il + 1)].in_norm;
+                df_conv_add_rms_kernel<<<B, 256, 0, d->s>>>(m->o, m->cbuf, cd, l.mlp_base, 1, E, m->taps, m->group,
+                                                            m->h, nw, m->eps, m->x, last ? 1 : 0);
+            } else {
+                df_conv_add_kernel<<<B, 256, 0, d->s>>>(m->o, m->cbuf, cd, l.mlp_base, 1, E, m->taps, m->group, m->h);
+            }
         }
         // the mask rows' final norm, the target's head, the selector's gate, the candidates and the walk
-        df_rms_kernel<<<n, 256, 0, d->s>>>(m->h + E, m->norm, m->eps, E, m->x);
+        if (!fuse_rms)
+            df_rms_kernel<<<n, 256, 0, d->s>>>(m->h + E, m->norm, m->eps, E, m->x);
         k::to_f16(m->x, (size_t) n * E, (uint16_t*) d->x16, d->s);
         if (d->head_raw)
             k::mv_blocks_multi(d->head_type, d->head_raw, n_rows, E, (const uint16_t*) d->x16, n, d->base, n_rows,

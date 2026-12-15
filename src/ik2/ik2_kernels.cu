@@ -1978,6 +1978,80 @@ __global__ void loop_gate_apply_kernel(LoopGateArgs a, int T, int C, int R, floa
     const size_t i = (size_t) t * C + c;
     a.y[j][i] = (1.0f - tanhf(f)) * a.x[j][i] + tanhf(gn) * a.m[j][i];
 }
+
+// (Qwen4-authored + overseer-reviewed Iteration 5) Multi-token loop_gates kernels for verify windows (T = 2..8):
+// reads D, F, G gate matrices ONCE across all T tokens (up to 8x DRAM bandwidth reduction, bit-for-bit identical).
+template <bool Compact, int MT>
+__global__ void __launch_bounds__(128)
+loop_gate_dots_multi_kernel(LoopGateArgs a, int T, int C, int R, float* sc) {
+    __shared__ float sh[4][4];
+    const int r = blockIdx.x, j = blockIdx.y, tid = threadIdx.x, warp = tid >> 5;
+    const size_t row = (size_t) r * 2 * C;
+    float ax[MT], am[MT], sx[MT], sm[MT];
+#pragma unroll
+    for (int t = 0; t < MT; ++t) ax[t] = 0.0f, am[t] = 0.0f, sx[t] = 0.0f, sm[t] = 0.0f;
+    for (int c = tid; c < C; c += 128) {
+        const float w_x = gate_weight<Compact>(a.D[j], row + c);
+        const float w_m = gate_weight<Compact>(a.D[j], row + C + c);
+#pragma unroll
+        for (int t = 0; t < MT; ++t) {
+            const float xv = a.x[j][(size_t) t * C + c];
+            const float mv = a.m[j][(size_t) t * C + c];
+            ax[t] += w_x * xv;
+            am[t] += w_m * mv;
+            sx[t] += xv * xv;
+            sm[t] += mv * mv;
+        }
+    }
+    for (int t = 0; t < MT; ++t) {
+        const float vax = wsum(ax[t]), vam = wsum(am[t]), vsx = wsum(sx[t]), vsm = wsum(sm[t]);
+        if ((tid & 31) == 0) sh[warp][0] = vax, sh[warp][1] = vam, sh[warp][2] = vsx, sh[warp][3] = vsm;
+        __syncthreads();
+        if (tid == 0) {
+            float* o = sc + ((size_t) j * T + t) * (2 * R + 2);
+            o[2 * r] = sh[0][0] + sh[1][0] + sh[2][0] + sh[3][0];
+            o[2 * r + 1] = sh[0][1] + sh[1][1] + sh[2][1] + sh[3][1];
+            if (r == 0) {
+                o[2 * R] = sh[0][2] + sh[1][2] + sh[2][2] + sh[3][2];
+                o[2 * R + 1] = sh[0][3] + sh[1][3] + sh[2][3] + sh[3][3];
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <bool Compact, int MT>
+__global__ void __launch_bounds__(32)
+loop_gate_apply_multi_kernel(LoopGateArgs a, int T, int C, int R, float eps, const float* __restrict__ sc) {
+    __shared__ float sh_g[MT][kLoopRankMax];
+    const int j = blockIdx.y, tid = threadIdx.x;
+    for (int t = 0; t < MT; ++t) {
+        const float* o = sc + ((size_t) j * T + t) * (2 * R + 2);
+        const float rx = rsqrtf(o[2 * R] / (float) C + eps), rm = rsqrtf(o[2 * R + 1] / (float) C + eps);
+        for (int i = tid; i < R; i += 32) sh_g[t][i] = rx * o[2 * i] + rm * o[2 * i + 1];
+    }
+    __syncthreads();
+    const int c = (int) blockIdx.x * 32 + tid;
+    if (c >= C) return;
+    float f[MT], gn[MT];
+#pragma unroll
+    for (int t = 0; t < MT; ++t) f[t] = 0.0f, gn[t] = 0.0f;
+    for (int r = 0; r < R; ++r) {
+        const float w_f = gate_weight<Compact>(a.F[j], (size_t) r * C + c);
+        const float w_g = gate_weight<Compact>(a.G[j], (size_t) r * C + c);
+#pragma unroll
+        for (int t = 0; t < MT; ++t) {
+            const float gv = sh_g[t][r];
+            f[t] += w_f * gv;
+            gn[t] += w_g * gv;
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < MT; ++t) {
+        const size_t i = (size_t) t * C + c;
+        a.y[j][i] = (1.0f - tanhf(f[t])) * a.x[j][i] + tanhf(gn[t]) * a.m[j][i];
+    }
+}
 // ---- sampling: the largest logits found on the device - the host gets a thousand or two candidates and not the
 // vocabulary (copying 200,000 logits out and sorting them was 0.8 ms a token).  A histogram of the values a block,
 // the bin from which the bins hold K values at least, the values of those bins gathered.
@@ -4309,6 +4383,73 @@ experts_down_i8_fast_kernel(const uint8_t* const* blob, size_t off_down, const u
     const int sub_row = lane / NL, sub_lane = lane & (NL - 1);
     const int row = (blockIdx.x * WARPS + warp) * RPW + sub_row;
     if (row >= C) return;
+    const uint8_t* w = blob[s] + off_down;
+    const float v = row_dot_i8_lanes<TY, NL>(w + (size_t) row * rb_down, qx, dx, F, sub_lane);
+    if (sub_lane == 0) y[(size_t) s * C + row] = v;
+}
+
+// (Qwen4-authored + overseer-reviewed Iteration 3) Zero-LDS, zero-barrier pre-quantized plain-token experts:
+// quantize S rows once into L1-cached global q[s], eliminating 72x-576x redundant i8_quant_xs + 14 KB LDS/block.
+__global__ void __launch_bounds__(64)
+i8_quant_tok_rows_kernel(const float* __restrict__ src, const int* __restrict__ tok, int K, int8_t* __restrict__ out,
+                         size_t qs) {
+    const int s = blockIdx.x;
+    const int tr = tok ? tok[s] : 0;
+    int8_t* qx = out + (size_t) s * qs;
+    float* dx = (float*) (qx + K);
+    for (int sb = threadIdx.x; sb < K / 32; sb += blockDim.x) {
+        const float* fp = src + (size_t) tr * K + sb * 32;
+        float x[32];
+        float amax = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            x[j] = fp[j];
+            amax = fmaxf(amax, fabsf(x[j]));
+        }
+        const float d = amax / 127.0f, id = d > 0.0f ? 1.0f / d : 0.0f;
+        dx[sb] = d;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) qx[sb * 32 + j] = (int8_t) __float2int_rn(x[j] * id);
+    }
+}
+
+template <int WARPS, int TY>
+__global__ void __launch_bounds__(WARPS * 32)
+experts_gate_up_swiglu_i8_preq_kernel(const uint8_t* const* blob, size_t eb0, const int8_t* __restrict__ q, size_t qs,
+                                      int C, int F, size_t rb_gate, size_t rb_up, const float* sg, const float* su,
+                                      float gcap, float ucap, uint16_t* h, const int* orow, int h_ld) {
+    constexpr int NL = 8;
+    constexpr int RPW = 32 / NL;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int sub_row = lane / NL, sub_lane = lane & (NL - 1);
+    const int s = blockIdx.y;
+    const int r = (blockIdx.x * WARPS + warp) * RPW + sub_row;
+    if (r >= F) return;
+    const int8_t* qx = q + (size_t) s * qs;
+    const float* dx = (const float*) (qx + C);
+    const uint8_t* bl = blob[s];
+    const float vg = row_dot_i8_lanes<TY, NL>(bl + (size_t) r * rb_gate, qx, dx, C, sub_lane);
+    const float vu = row_dot_i8_lanes<TY, NL>(bl + eb0 + (size_t) r * rb_up, qx, dx, C, sub_lane);
+    if (sub_lane == 0) {
+        const float g = vg * (sg ? sg[s] : 1.0f), u = vu * (su ? su[s] : 1.0f);
+        h[(size_t) (orow ? orow[s] : s) * h_ld + r] =
+            f2h(gcap * tanhf(g / gcap) * (1.0f / (1.0f + expf(-g))) * ucap * tanhf(u / ucap));
+    }
+}
+
+template <int WARPS, int TY>
+__global__ void __launch_bounds__(WARPS * 32)
+experts_down_i8_preq_kernel(const uint8_t* const* blob, size_t off_down, const int8_t* __restrict__ q, size_t qs, int C,
+                            int F, size_t rb_down, float* y) {
+    constexpr int NL = 4;
+    constexpr int RPW = 32 / NL;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int sub_row = lane / NL, sub_lane = lane & (NL - 1);
+    const int s = blockIdx.y;
+    const int row = (blockIdx.x * WARPS + warp) * RPW + sub_row;
+    if (row >= C) return;
+    const int8_t* qx = q + (size_t) s * qs;
+    const float* dx = (const float*) (qx + F);
     const uint8_t* w = blob[s] + off_down;
     const float v = row_dot_i8_lanes<TY, NL>(w + (size_t) row * rb_down, qx, dx, F, sub_lane);
     if (sub_lane == 0) y[(size_t) s * C + row] = v;
@@ -7316,6 +7457,44 @@ __global__ void conv_block_kernel(const float* __restrict__ x, int x_ld, float* 
     hist[c] = h0, hist[(size_t) C + c] = h1, hist[(size_t) 2 * C + c] = h2;
 }
 
+// (Qwen4-authored + overseer-reviewed) Fused MoE combine + short conv + residual for verify windows (dyn == nullptr).
+// Eliminates 48 launches + 48 x T*C W.tmp round-trips per verify window with bit-for-bit identical FP32 math.
+__global__ void __launch_bounds__(128)
+moe_combine_conv_block_kernel(const float* __restrict__ y32, const int* __restrict__ inv, const float* __restrict__ wt,
+                              int T, int K, int C, float* __restrict__ hist, const float* __restrict__ w,
+                              const float* __restrict__ res, int res_ld, float* __restrict__ out, int out_ld,
+                              float* __restrict__ rec_old, float* __restrict__ rec_x) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    float h0 = hist[c], h1 = hist[(size_t) C + c], h2 = hist[(size_t) 2 * C + c];
+    if (rec_old) rec_old[c] = h0, rec_old[(size_t) C + c] = h1, rec_old[(size_t) 2 * C + c] = h2;
+    const float* wc = w + (size_t) c * 4;
+    const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
+    for (int t = 0; t < T; ++t) {
+        const int* inv_row = inv + (size_t) t * K;
+        const float* wt_row = wt + (size_t) t * K;
+        float xn = 0.0f;
+        if (K == 8) {
+            int iv[8];
+            float wk[8], yv[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) iv[k] = inv_row[k], wk[k] = wt_row[k];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) yv[k] = y32[(size_t) iv[k] * C + c];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) xn += wk[k] * yv[k];
+        } else {
+            for (int k = 0; k < K; ++k) xn += wt_row[k] * y32[(size_t) inv_row[k] * C + c];
+        }
+        if (rec_x) rec_x[(size_t) t * C + c] = xn;
+        float a = w0 * h0 + w1 * h1 + w2 * h2 + w3 * xn;
+        if (res) a += res[(size_t) t * res_ld + c];
+        out[(size_t) t * out_ld + c] = a;
+        h0 = h1, h1 = h2, h2 = xn;
+    }
+    hist[c] = h0, hist[(size_t) C + c] = h1, hist[(size_t) 2 * C + c] = h2;
+}
+
 // every short conv's history as after the first n of a window's tokens, all the layers' convs in one launch
 __global__ void rollback_block_kernel(const ConvRec* __restrict__ recs, int n) {
     const ConvRec rc = recs[blockIdx.y];
@@ -7558,6 +7737,87 @@ __global__ void route_rows_kernel(const float* __restrict__ logits, const float*
     }
     __syncthreads();
     if (pick) top[(size_t) t * K + pos] = e, w[(size_t) t * K + pos] = sl / (sig[K] + 1e-20f) * scale;
+}
+
+// (Qwen4-authored + overseer-reviewed Iteration 4) Single-block fused route_rows + group_route for verify windows
+// (E <= 128, S = T * K <= 64): eliminates 48 launches + 48 global rtop/rw round-trips per verify window, bit-exact.
+__global__ void __launch_bounds__(128)
+route_and_group_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int T, int E, int K,
+                       float scale, const uint8_t* const* __restrict__ tab, const float* __restrict__ sg_t,
+                       const float* __restrict__ su_t, const float* __restrict__ sd_t,
+                       const uint8_t** __restrict__ blob, int* __restrict__ n, int* __restrict__ tok,
+                       int* __restrict__ row, float* __restrict__ sg, float* __restrict__ su,
+                       float* __restrict__ wt, int* __restrict__ inv) {
+    __shared__ float val[128];
+    __shared__ uint32_t picked[4];
+    __shared__ float sig[65];
+    __shared__ int ex[64], lead[64], gid[64];
+    __shared__ float ew[64];
+    const int S = T * K;
+    const int e = threadIdx.x, lane = e & 31, warp = e >> 5;
+    if (e < 64) {
+        ex[e] = -1;
+        if (e < S) n[e] = 0;
+    }
+    for (int t = 0; t < T; ++t) {
+        const float* lg = logits + (size_t) t * E;
+        const float sl = e < E ? 1.0f / (1.0f + expf(-__ldg(lg + e))) : 0.0f;
+        const float v = e < E ? sl + __ldg(bias + e) : -INFINITY;
+        if (e < E) val[e] = v;
+        __syncthreads();
+        int rank = 0;
+        for (int j = 0; j < E; ++j) {
+            const float o = val[j];
+            rank += (o > v || (o == v && j < e)) ? 1 : 0;
+        }
+        const bool pick = e < E && rank < K;
+        const uint32_t mine = __ballot_sync(0xffffffffu, pick);
+        if (lane == 0) picked[warp] = mine;
+        __syncthreads();
+        int pos = __popc(mine & ((1u << lane) - 1u));
+        for (int ww = 0; ww < warp; ++ww) pos += __popc(picked[ww]);
+        if (pick) sig[pos] = sl;
+        __syncthreads();
+        if (e == 0) {
+            float sum = 0.0f;
+            for (int k = 0; k < K; ++k) sum += sig[k];
+            sig[K] = sum;
+        }
+        __syncthreads();
+        if (pick) {
+            const int idx = t * K + pos;
+            ex[idx] = e;
+            ew[idx] = sl / (sig[K] + 1e-20f) * scale;
+        }
+        __syncthreads();
+    }
+    const int i = e;
+    int first = i, m = 0, cnt = 0;
+    if (i < S) {
+        const int ei = ex[i];
+        for (int j = 0; j < S; ++j)
+            if (ex[j] == ei) {
+                if (j < first) first = j;
+                if (j < i) ++m;
+                ++cnt;
+            }
+    }
+    if (i < 64) lead[i] = (i < S && first == i) ? 1 : 0;
+    __syncthreads();
+    if (i < 64 && lead[i]) {
+        int gx = 0;
+        for (int j = 0; j < i; ++j) gx += lead[j];
+        gid[i] = gx;
+    }
+    __syncthreads();
+    if (i >= S) return;
+    const int g = gid[first];
+    const int ei = ex[i];
+    tok[g * kGroupMax + m] = i / K, row[g * kGroupMax + m] = i;
+    if (first == i) blob[g] = tab[ei], n[g] = cnt;
+    sg[i] = sg_t ? sg_t[ei] : 1.0f, su[i] = su_t ? su_t[ei] : 1.0f;
+    wt[i] = ew[i] * (sd_t ? sd_t[ei] : 1.0f);
+    inv[i] = i;
 }
 
 // a lane's part of a Q8_0 block of its two rows (34 bytes: the FP16 scale, 32 int8): the scales, and the values
@@ -8012,6 +8272,31 @@ void loop_gates(const LoopGate* gt, int n, int T, int C, int R, float eps, float
         a.F[j] = compact ? (const void*)gt[j].compact[1] : gt[j].F;
         a.G[j] = compact ? (const void*)gt[j].compact[2] : gt[j].G;
     }
+    static const bool gate_multi = !(getenv("IK2_GATE_MULTI") && !atoi(getenv("IK2_GATE_MULTI")));
+    if (gate_multi && T >= 2 && T <= 8 && R <= kLoopRankMax) {
+        const dim3 dots_m((unsigned) R, (unsigned) n);
+        const dim3 apply_m((unsigned) ((C + 31) / 32), (unsigned) n);
+#define IK2_LGM(MT) do { \
+            if (compact) { \
+                loop_gate_dots_multi_kernel<true, MT><<<dots_m, 128, 0, s>>>(a, T, C, R, sc); \
+                loop_gate_apply_multi_kernel<true, MT><<<apply_m, 32, 0, s>>>(a, T, C, R, eps, sc); \
+            } else { \
+                loop_gate_dots_multi_kernel<false, MT><<<dots_m, 128, 0, s>>>(a, T, C, R, sc); \
+                loop_gate_apply_multi_kernel<false, MT><<<apply_m, 32, 0, s>>>(a, T, C, R, eps, sc); \
+            } } while (0)
+        switch (T) {
+            case 2: IK2_LGM(2); break;
+            case 3: IK2_LGM(3); break;
+            case 4: IK2_LGM(4); break;
+            case 5: IK2_LGM(5); break;
+            case 6: IK2_LGM(6); break;
+            case 7: IK2_LGM(7); break;
+            default: IK2_LGM(8); break;
+        }
+#undef IK2_LGM
+        check("loop_gates (multi)");
+        return;
+    }
     const dim3 dots(R, n, T);
     if (compact)
         loop_gate_dots_kernel<true><<<dots, 128, 0, s>>>(a, T, C, R, sc);
@@ -8239,6 +8524,7 @@ void launch_experts_gate_up(const uint8_t* const* blob, const int* tok, int S, i
     experts_gate_up_kernel<WARPS, ROWS><<<g, WARPS * 32, xp_floats(C) * 4, s>>>(
         blob, tok, ty_gate, ty_up, eb0, x, C, F, mv_row_bytes(ty_gate, C), mv_row_bytes(ty_up, C), gu);
 }
+static int8_t* gi8q_buf(size_t bytes);
 template <int WARPS, int ROWS>
 void launch_experts_down(const uint8_t* const* blob, int S, int ty_down, size_t off_down, const uint16_t* h, int C,
                          int F, float* y, cudaStream_t s) {
@@ -8256,9 +8542,19 @@ void launch_experts_down(const uint8_t* const* blob, int S, int ty_down, size_t 
             blob, ty_down, off_down, h, C, F, mv_row_bytes(ty_down, F), y);
     else if (tok_ty_ok(ty_down) && F % 32 == 0) {
         static const bool subwarp = !(getenv("IK2_TOK_SUBWARP") && !atoi(getenv("IK2_TOK_SUBWARP")));
+        static const bool preq = !(getenv("IK2_TOK_PREQ") && !atoi(getenv("IK2_TOK_PREQ")));
         const dim3 gf((unsigned) ((C + WARPS * 8 - 1) / (WARPS * 8)), (unsigned) S);
+        const bool use_preq = subwarp && preq && S <= 64 && tok_i8_on(ty_down);
+        size_t qs = 0;
+        int8_t* q = nullptr;
+        if (use_preq) {
+            qs = (i8_bytes(F) + 15) & ~(size_t) 15;
+            q = gi8q_buf((size_t) S * qs + 65536);
+            i8_quant_rows_kernel<<<S, 64, 0, s>>>(h, true, F, q, qs);
+        }
 #define IK2_DOWN(T) do { const int md = tok_i8_on(ty_down) ? 2 : grid_lds_on() ? 1 : 0; \
-            if (md == 2 && subwarp) experts_down_i8_fast_kernel<WARPS, T><<<gf, WARPS * 32, grid_smem<T>(F), s>>>(blob, off_down, h, C, F, mv_row_bytes(ty_down, F), y); \
+            if (md == 2 && use_preq) experts_down_i8_preq_kernel<WARPS, T><<<gf, WARPS * 32, 0, s>>>(blob, off_down, q, qs, C, F, mv_row_bytes(ty_down, F), y); \
+            else if (md == 2 && subwarp) experts_down_i8_fast_kernel<WARPS, T><<<gf, WARPS * 32, grid_smem<T>(F), s>>>(blob, off_down, h, C, F, mv_row_bytes(ty_down, F), y); \
             else if (md == 2) experts_down_kernel<WARPS, ROWS, T, 2><<<g, WARPS * 32, grid_smem<T>(F), s>>>(blob, ty_down, off_down, h, C, F, mv_row_bytes(ty_down, F), y); \
             else if (md == 1) experts_down_kernel<WARPS, ROWS, T, 1><<<g, WARPS * 32, grid_smem<T>(F), s>>>(blob, ty_down, off_down, h, C, F, mv_row_bytes(ty_down, F), y); \
             else experts_down_kernel<WARPS, ROWS, T, 0><<<g, WARPS * 32, xp_floats(F) * 4, s>>>(blob, ty_down, off_down, h, C, F, mv_row_bytes(ty_down, F), y); } while (0)
@@ -8548,9 +8844,19 @@ void launch_experts_gate_up_swiglu(const uint8_t* const* blob, const int* tok, i
             ucap, h, orow, h_ld > 0 ? h_ld : F);
     else if (tok_ty_ok(ty_gate) && ty_gate == ty_up && C % 32 == 0) {
         static const bool subwarp = !(getenv("IK2_TOK_SUBWARP") && !atoi(getenv("IK2_TOK_SUBWARP")));
+        static const bool preq = !(getenv("IK2_TOK_PREQ") && !atoi(getenv("IK2_TOK_PREQ")));
         const dim3 gf((unsigned) ((F + WARPS * 4 - 1) / (WARPS * 4)), (unsigned) S);
+        const bool use_preq = subwarp && preq && S <= 64 && tok_i8_on(ty_gate);
+        size_t qs = 0;
+        int8_t* q = nullptr;
+        if (use_preq) {
+            qs = (i8_bytes(C) + 15) & ~(size_t) 15;
+            q = gi8q_buf((size_t) S * qs + 65536);
+            i8_quant_tok_rows_kernel<<<S, 64, 0, s>>>(x, tok, C, q, qs);
+        }
 #define IK2_GU(T) do { const int md = tok_i8_on(ty_gate) ? 2 : grid_lds_on() ? 1 : 0; \
-            if (md == 2 && subwarp) experts_gate_up_swiglu_i8_fast_kernel<WARPS, T><<<gf, WARPS * 32, grid_smem<T>(C), s>>>(blob, tok, eb0, x, C, F, mv_row_bytes(ty_gate, C), mv_row_bytes(ty_up, C), sg, su, gcap, ucap, h, orow, h_ld > 0 ? h_ld : F); \
+            if (md == 2 && use_preq) experts_gate_up_swiglu_i8_preq_kernel<WARPS, T><<<gf, WARPS * 32, 0, s>>>(blob, eb0, q, qs, C, F, mv_row_bytes(ty_gate, C), mv_row_bytes(ty_up, C), sg, su, gcap, ucap, h, orow, h_ld > 0 ? h_ld : F); \
+            else if (md == 2 && subwarp) experts_gate_up_swiglu_i8_fast_kernel<WARPS, T><<<gf, WARPS * 32, grid_smem<T>(C), s>>>(blob, tok, eb0, x, C, F, mv_row_bytes(ty_gate, C), mv_row_bytes(ty_up, C), sg, su, gcap, ucap, h, orow, h_ld > 0 ? h_ld : F); \
             else if (md == 2) experts_gate_up_swiglu_kernel<WARPS, ROWS, T, 2><<<g, WARPS * 32, grid_smem<T>(C), s>>>(blob, tok, ty_gate, ty_up, eb0, x, C, F, mv_row_bytes(ty_gate, C), mv_row_bytes(ty_up, C), sg, su, gcap, ucap, h, orow, h_ld > 0 ? h_ld : F); \
             else if (md == 1) experts_gate_up_swiglu_kernel<WARPS, ROWS, T, 1><<<g, WARPS * 32, grid_smem<T>(C), s>>>(blob, tok, ty_gate, ty_up, eb0, x, C, F, mv_row_bytes(ty_gate, C), mv_row_bytes(ty_up, C), sg, su, gcap, ucap, h, orow, h_ld > 0 ? h_ld : F); \
             else experts_gate_up_swiglu_kernel<WARPS, ROWS, T, 0><<<g, WARPS * 32, xp_floats(C) * 4, s>>>(blob, tok, ty_gate, ty_up, eb0, x, C, F, mv_row_bytes(ty_gate, C), mv_row_bytes(ty_up, C), sg, su, gcap, ucap, h, orow, h_ld > 0 ? h_ld : F); } while (0)
@@ -9285,6 +9591,23 @@ void conv_block(const float* x, int x_ld, float* hist, const float* w, const flo
     conv_block_kernel<<<(unsigned) ((C + 127) / 128), 128, 0, s>>>(x, x_ld, hist, w, dyn, d_ld, heads > 0 ? heads : 1,
                                                                    T, C, res, res_ld, y, y_ld, rec_old, rec_x);
     check("conv_block");
+}
+void moe_combine_conv_block(const float* y32, const int* inv, const float* wt, int T, int K, int C, float* hist,
+                            const float* w, const float* res, int res_ld, float* out, int out_ld, float* rec_old,
+                            float* rec_x, cudaStream_t s) {
+    if (T <= 0) return;
+    moe_combine_conv_block_kernel<<<(unsigned) ((C + 127) / 128), 128, 0, s>>>(
+        y32, inv, wt, T, K, C, hist, w, res, res_ld, out, out_ld, rec_old, rec_x);
+    check("moe_combine_conv_block");
+}
+void route_and_group(const float* logits, const float* bias, int T, int E, int K, float scale,
+                     const uint8_t* const* tab, const float* sg_t, const float* su_t, const float* sd_t,
+                     const uint8_t** blob, int* n, int* tok, int* row, float* sg, float* su, float* wt, int* inv,
+                     cudaStream_t s) {
+    if (T <= 0) return;
+    route_and_group_kernel<<<1, 128, 0, s>>>(logits, bias, T, E, K, scale, tab, sg_t, su_t, sd_t, blob, n, tok, row,
+                                             sg, su, wt, inv);
+    check("route_and_group");
 }
 void rollback_block(const ConvRec* recs, int n_recs, int n, cudaStream_t s) {
     if (n_recs <= 0) return;

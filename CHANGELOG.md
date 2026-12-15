@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.7.0 - 2026-12-15
+
+- **Zero-LDS pre-quantized plain-token experts (`IK2_TOK_PREQ=1`):** Hoisted int8 activation quantization out of the `72 x S` expert blocks into a single tiny `i8_quant_tok_rows_kernel` / `i8_quant_rows_kernel` launch into L1-cached global memory, removing ~14 KB LDS/block and 2 `__syncthreads()` per block. Plain decode (`p0`, RX 7900 XT): **112.3 -> 118.6 tok/s** (0.02 tok/s spread, 100% bit-for-bit identical MD5).
+- **Fused verify-window `moe_combine_conv_block_kernel` (`IK2_FUSE_MC_BLK=1`):** Fused `moe_combine_f32` + MLP `conv_block` across all 48 verify-window layer passes, eliminating 48 kernel launches and 3.54 MB of `W.tmp` VRAM round-trips per verify window. DFlash2 codegen (`p_code`, RX 7900 XT): **164.2 -> 176.1 tok/s** peak (`168.4-176.1 tok/s`, 100% bit-for-bit identical MD5).
+- **Multi-token `loop_gates` (`IK2_GATE_MULTI=1`, 72-block `loop_gate_apply_multi_kernel`):** Reads BF16 `D`, `F`, `G` loop-gate weights once across all `T <= 8` verify-window tokens instead of up to 8x redundantly, with 100% bit-exact parity.
+
 ## 1.6.0 - 2026-12-14
 
 - **100%-SIMD-utilization sub-warp experts (`gi8q` verify window + plain-token `row_dot_i8`):** Replaced 32-lane-per-row reductions (which wasted 25-44% of lanes on the tail iteration for `C=2304 -> 72` sub-blocks and `F=1152 -> 36` sub-blocks) with **8 lanes/row (4 rows/warp, 9 exact iterations, 3 XOR shuffles)** for gate+up and **4 lanes/row (8 rows/warp, 9 exact iterations, 2 XOR shuffles)** for down, chunked `NC=4` with `__launch_bounds__`. Plain decode (`p0`, no drafter): RX 7900 XT **102.76 -> 112.70 tok/s (+9.7%)**, Radeon 8060S **44.98 -> 48.88 tok/s (+8.7%)**, identical token prefix. Toggleable via `IK2_TOK_SUBWARP=0`.

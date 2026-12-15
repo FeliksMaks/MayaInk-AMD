@@ -502,6 +502,13 @@ size_t attn_block_scratch(int H, int T, int n_split);
 void conv_block(const float* x, int x_ld, float* hist, const float* w, const float* dyn, int d_ld, int heads, int T,
                 int C, const float* res, int res_ld, float* y, int y_ld, float* rec_old, float* rec_x,
                 cudaStream_t s);
+void moe_combine_conv_block(const float* y32, const int* inv, const float* wt, int T, int K, int C, float* hist,
+                            const float* w, const float* res, int res_ld, float* out, int out_ld, float* rec_old,
+                            float* rec_x, cudaStream_t s);
+void route_and_group(const float* logits, const float* bias, int T, int E, int K, float scale,
+                     const uint8_t* const* tab, const float* sg_t, const float* su_t, const float* sd_t,
+                     const uint8_t** blob, int* n, int* tok, int* row, float* sg, float* su, float* wt, int* inv,
+                     cudaStream_t s);
 /// A conv's record of a window (conv_block's rec_old, rec_x) and its history.
 struct ConvRec {
     const float* old;
