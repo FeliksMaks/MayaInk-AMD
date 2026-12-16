@@ -16,17 +16,23 @@ namespace {
 
 constexpr int kRmBM = 32, kRmBN = 128, kRmBK = 64, kRmLd = kRmBK + 8;   // (row pad: the lanes' rows on other banks)
 
+// Explicit address_space(1) non-flat global load for RDNA 3 / 3.5 (gfx1100 / gfx1151)
+// Forces global_load_b32 instead of flat_load_b32, cutting TLB/address-gen overhead.
+__device__ __forceinline__ uint32_t rm_gl32(const uint32_t* p) {
+    return *(const uint32_t __attribute__((address_space(1)))*)(uintptr_t)p;
+}
+
 // a block's W tile row: 64 values of one row (k-step ks) from its blocks into FP16 in shared memory
 template <int TY>
 __device__ __forceinline__ void rm_load_w(const uint8_t* row, int ks, uint32_t (&w)[17]) {
     if constexpr (TY == kNVFP4) {   // a 64-value block: 4 scales, 32 bytes of codes
         const uint32_t* p = (const uint32_t*) (row + (size_t) ks * 36);
 #pragma unroll
-        for (int i = 0; i < 9; ++i) w[i] = __ldg(p + i);
+        for (int i = 0; i < 9; ++i) w[i] = rm_gl32(p + i);
     } else {   // Q8_0: two 32-value blocks (34 bytes each)
         const uint32_t* p = (const uint32_t*) (row + (size_t) ks * 68);
 #pragma unroll
-        for (int i = 0; i < 17; ++i) w[i] = __ldg(p + i);
+        for (int i = 0; i < 17; ++i) w[i] = rm_gl32(p + i);
     }
 }
 template <int TY>
