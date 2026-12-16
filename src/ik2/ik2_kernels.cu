@@ -1836,16 +1836,31 @@ __global__ void moe_combine_conv_kernel(const float* __restrict__ y, const int* 
 #pragma unroll
         for (int k = 0; k < 8; ++k) iv[k] = inv[k], wk[k] = wt[k];
 #pragma unroll
-        for (int k = 0; k < 8; ++k) yv[k] = y[(size_t) iv[k] * C + c];
+        for (int k = 0; k < 8; ++k) {
+#ifdef __HIP_DEVICE_COMPILE__
+            yv[k] = *(const float __attribute__((address_space(1)))*)(uintptr_t)(y + (size_t) iv[k] * C + c);
+#else
+            yv[k] = y[(size_t) iv[k] * C + c];
+#endif
+        }
 #pragma unroll
         for (int k = 0; k < 8; ++k) a += wk[k] * yv[k];
     } else
     for (int k = 0; k < K; ++k) a += wt[k] * y[(size_t) inv[k] * C + c];
+#ifdef __HIP_DEVICE_COMPILE__
+    const float h0 = *(const float __attribute__((address_space(1)))*)(uintptr_t)(hist + c);
+    const float h1 = *(const float __attribute__((address_space(1)))*)(uintptr_t)(hist + (size_t) C + c);
+    const float h2 = *(const float __attribute__((address_space(1)))*)(uintptr_t)(hist + (size_t) 2 * C + c);
+    const float4 wv = *(const float4 __attribute__((address_space(1)))*)(uintptr_t)(w + (size_t) c * 4);
+    float b = wv.x * h0 + wv.y * h1 + wv.z * h2 + wv.w * a;
+    if (res) b += *(const float __attribute__((address_space(1)))*)(uintptr_t)(res + c);
+#else
     const float h0 = hist[c], h1 = hist[(size_t) C + c], h2 = hist[(size_t) 2 * C + c];
     const float* wc = w + (size_t) c * 4;
     const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
     float b = w0 * h0 + w1 * h1 + w2 * h2 + w3 * a;
     if (res) b += res[c];
+#endif
     out[c] = b;
     hist[c] = h1;
     hist[(size_t) C + c] = h2;
@@ -6576,9 +6591,23 @@ __global__ void router_route_kernel(const uint16_t* __restrict__ Wr, int C, cons
         const int row = blockIdx.x * 4 + (threadIdx.x >> 5), ln = threadIdx.x & 31;
         if (row < E) {
             const uint16_t* wr = Wr + (size_t) row * C;
-            float a = 0.0f;
-            for (int i = ln; i < C; i += 32) a += h2f(wr[i]) * x[i];
-            a = wsum(a);
+            float a0 = 0.0f, a1 = 0.0f;
+            int i = ln * 4;
+            for (; i + 3 < C; i += 128) {
+#ifdef __HIP_DEVICE_COMPILE__
+                const uint2 wv = *(const uint2 __attribute__((address_space(1)))*)(uintptr_t)(wr + i);
+                const float4 xv = *(const float4 __attribute__((address_space(1)))*)(uintptr_t)(x + i);
+#else
+                const uint2 wv = *(const uint2*)(wr + i);
+                const float4 xv = *(const float4*)(x + i);
+#endif
+                a0 += h2f((uint16_t)(wv.x & 0xFFFFu)) * xv.x;
+                a1 += h2f((uint16_t)(wv.x >> 16)) * xv.y;
+                a0 += h2f((uint16_t)(wv.y & 0xFFFFu)) * xv.z;
+                a1 += h2f((uint16_t)(wv.y >> 16)) * xv.w;
+            }
+            for (; i < C; i += 32) a0 += h2f(wr[i]) * x[i];
+            float a = wsum(a0 + a1);
             if (ln == 0) logits[row] = a;
         }
     }
